@@ -276,7 +276,15 @@ impl ChunkExecutorActor {
         for shard_uid in &tracked {
             self.get_or_create_per_shard_executor(*shard_uid);
         }
-        let final_head = self.chain_store.final_head()?;
+        // Every block at or below the final execution head is executed in all its shards, so a
+        // shard only blocks above it still apply is needed. The chain's final head can be past
+        // blocks this node has not executed yet.
+        // Before execution has a final head, keep every executor.
+        let final_head = match self.chain_store.spice_final_execution_head() {
+            Ok(final_head) => final_head,
+            Err(Error::DBNotFoundErr(_)) => return Ok(tracked),
+            Err(err) => return Err(err),
+        };
         if final_head.height <= self.last_eviction_height {
             return Ok(tracked);
         }

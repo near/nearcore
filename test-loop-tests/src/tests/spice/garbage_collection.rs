@@ -4,6 +4,7 @@ use crate::utils::node::TestLoopNode;
 use near_async::messaging::Handler;
 use near_async::time::Duration;
 use near_chain::spice::core::get_last_certified_block_header;
+use near_chain_configs::TrackedShardsConfig;
 use near_client::NetworkAdversarialMessage;
 use near_client::Query;
 use near_client::client_actor::AdvProduceChunksMode;
@@ -19,6 +20,7 @@ use near_primitives::utils::{get_block_shard_id, get_block_shard_id_rev};
 use near_primitives::utils::{get_spice_invalid_chunk_key, get_spice_invalid_chunk_key_rev};
 use near_primitives::views::{FinalExecutionStatus, QueryRequest};
 use near_store::DBCol;
+use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,4 +341,124 @@ fn stored_invalid_chunks(node: &TestLoopNode) -> HashSet<(BlockHeight, ChunkHash
         .iter(DBCol::spice_invalid_chunks())
         .map(|(key, _)| get_spice_invalid_chunk_key_rev(&key).unwrap())
         .collect()
+}
+
+#[spice_only_test]
+fn test_spice_lagging_executor_with_shard_rotation() {
+    init_test_logger();
+
+    // Setup: a node tracks a different shard each epoch and its chunk applies can be slowed.
+    // GC removes the state of shards a node no longer tracks, so the node's execution must fall
+    // more epochs behind its head than GC keeps.
+    let epoch_length = 10;
+    let gc_num_epochs_to_keep = 3;
+    let lag_epochs = gc_num_epochs_to_keep + 1;
+    // Each shard comes back only after the lag, so no catch-up of a shard replaces state the
+    // lagging executor still applies.
+    let num_shards = lag_epochs + 2;
+    // More epochs than the test runs.
+    let num_epochs = 100;
+    let lagging = create_account_id("lagging");
+    let schedule: Vec<Vec<ShardId>> =
+        (0..num_epochs).map(|epoch_height| vec![ShardId::new(epoch_height % num_shards)]).collect();
+    let apply_delay: Arc<RwLock<Option<Duration>>> = Arc::new(RwLock::new(None));
+    let mut env = TestLoopBuilder::new()
+        .validators(1, 0)
+        .num_shards(num_shards as usize)
+        .epoch_length(epoch_length)
+        .gc_num_epochs_to_keep(gc_num_epochs_to_keep)
+        .add_non_validator_client(&lagging)
+        .config_modifier(move |config, index| {
+            // Validators come first, so the validator is node 0 and the lagging node node 1.
+            if index == 0 {
+                // The validator keeps the data the lagging node fetches from it.
+                config.gc.gc_num_epochs_to_keep = num_epochs;
+            } else {
+                config.tracked_shards_config = TrackedShardsConfig::Schedule(schedule.clone());
+            }
+        })
+        .task_delay_fn({
+            let apply_delay = apply_delay.clone();
+            let lagging = lagging.clone();
+            move |account_id, task_name| {
+                if account_id == &lagging && task_name == "apply_chunks" {
+                    *apply_delay.read()
+                } else {
+                    None
+                }
+            }
+        })
+        .build();
+    // GC removes old shard state only once execution is past the epochs it keeps.
+    env.validator_runner().run_until_head_height((gc_num_epochs_to_keep + 1) * epoch_length);
+
+    // Apply: the lagging node's execution falls `lag_epochs` epochs behind its head, while its
+    // head moves to new shards, evicts executors, unloads memtries and GCs shard state.
+    // At most one block applied per two blocks produced.
+    let block_production_delay = env.validator().client().config.min_block_production_delay.get();
+    *apply_delay.write() = Some(2 * block_production_delay);
+    let lag = lag_epochs * epoch_length;
+    env.runner_for_account(&lagging).run_until(
+        |node| node.head().height >= node.last_executed().height + lag,
+        // The lag grows by one block per two blocks produced.
+        4 * block_production_delay * lag as u32,
+    );
+    *apply_delay.write() = None;
+
+    // Check: once applies are fast again, the lagging node executes up to its head.
+    let head_height = env.node_for_account(&lagging).head().height;
+    env.runner_for_account(&lagging).run_until_executed_height(head_height);
+}
+
+#[spice_only_test]
+fn test_spice_executor_applies_shard_after_rotating_out() {
+    init_test_logger();
+
+    // Setup: a node tracks a different shard each epoch, so at an epoch switch it stops tracking
+    // the shard of the epoch that ends, and its apply results can arrive late.
+    let epoch_length = 10;
+    let num_shards: u64 = 3;
+    // More epochs than the test runs.
+    let num_epochs = 100;
+    let rotating = create_account_id("rotating");
+    let schedule: Vec<Vec<ShardId>> =
+        (0..num_epochs).map(|epoch_height| vec![ShardId::new(epoch_height % num_shards)]).collect();
+    let apply_result_delay: Arc<RwLock<Option<Duration>>> = Arc::new(RwLock::new(None));
+    let mut env = TestLoopBuilder::new()
+        .validators(1, 0)
+        .num_shards(num_shards as usize)
+        .epoch_length(epoch_length)
+        .add_non_validator_client(&rotating)
+        .config_modifier(move |config, index| {
+            // Validators come first, so the rotating node is node 1.
+            if index == 1 {
+                config.tracked_shards_config = TrackedShardsConfig::Schedule(schedule.clone());
+            }
+        })
+        .spice_apply_result_delay_fn({
+            let apply_result_delay = apply_result_delay.clone();
+            let rotating = rotating.clone();
+            move |account_id| {
+                if account_id == &rotating { *apply_result_delay.read() } else { None }
+            }
+        })
+        .build();
+    env.runner_for_account(&rotating).run_until_new_epoch();
+    env.runner_for_account(&rotating).run_until_new_epoch();
+    let epoch_start_height = {
+        let node = env.node_for_account(&rotating);
+        node.client().epoch_manager.get_epoch_start_height(&node.head().last_block_hash).unwrap()
+    };
+    let next_epoch_start_height = epoch_start_height + epoch_length;
+    env.runner_for_account(&rotating).run_until_head_height(next_epoch_start_height - 2);
+
+    // Apply: the results of the epoch's last applies arrive after the head enters the next
+    // epoch, where the node no longer tracks the shard.
+    let block_production_delay = env.validator().client().config.min_block_production_delay.get();
+    *apply_result_delay.write() = Some(3 * block_production_delay);
+    env.runner_for_account(&rotating).run_until_head_height(next_epoch_start_height + 1);
+    *apply_result_delay.write() = None;
+
+    // Check: the node executes past the epoch switch.
+    env.runner_for_account(&rotating).run_until_executed_height(next_epoch_start_height + 1);
 }

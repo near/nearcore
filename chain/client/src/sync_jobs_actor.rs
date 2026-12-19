@@ -62,6 +62,11 @@ impl SyncJobsActor {
                 ((shard_id, cached_shard_update_key), boxed)
             })
             .collect();
-        PendingShardJobs::run("apply_chunks", self.apply_chunks_spawner.clone(), jobs, on_done);
+        PendingShardJobs::run(
+            "catchup_apply_chunks",
+            self.apply_chunks_spawner.clone(),
+            jobs,
+            on_done,
+        );
     }
 }
