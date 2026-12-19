@@ -12,9 +12,11 @@ use near_primitives::types::{AccountId, BlockHeight};
 use near_store::adapter::trie_store::{TrieStoreUpdateAdapter, get_shard_uid_mapping};
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::db::TRIE_STATE_RESHARDING_STATUS_KEY;
-use near_store::flat::FlatStorageStatus;
+use near_store::flat::{FlatStorageReshardingStatus, FlatStorageStatus};
 use near_store::metrics::resharding::trie_state_metrics;
-use near_store::trie::mem::loading::load_trie_from_flat_state_and_delta;
+use near_store::trie::mem::loading::{
+    load_trie_from_flat_state, load_trie_from_flat_state_and_delta,
+};
 use near_store::trie::mem::memtries::MemTries;
 use near_store::trie::ops::resharding::RetainMode;
 use near_store::{DBCol, StorageError};
@@ -477,14 +479,30 @@ impl TrieStateResharder {
         children: Vec<(ShardUId, RetainMode)>,
     ) -> Result<HashMap<ShardUId, Arc<RwLock<MemTries>>>, Error> {
         let tries = self.runtime.get_tries();
+        let store = self.runtime.store();
         let parent_shard_uid = status.parent_shard_uid;
+        let flat_head_matches_resharding_block =
+            match store.flat_store().get_flat_storage_status(parent_shard_uid) {
+                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                    split_params,
+                )) => split_params.flat_head.height == status.resharding_block_height,
+                _ => false,
+            };
         // Never parallelize here because ReshardingActor may run concurrently with chunk processing.
-        let (parent_memtries, _, _) = load_trie_from_flat_state_and_delta(
-            &self.runtime.store(),
-            parent_shard_uid,
-            None,
-            false,
-        )?;
+        let parent_memtries = if flat_head_matches_resharding_block {
+            // When flat_head is already at the resharding block, load the persisted
+            // `parent_state_root` directly so resuming past the GC window does not depend
+            // on pruned `DBCol::ChunkExtra` rows (for flat_head or later deltas).
+            load_trie_from_flat_state(
+                &store,
+                parent_shard_uid,
+                status.parent_state_root,
+                status.resharding_block_height,
+                false,
+            )?
+        } else {
+            load_trie_from_flat_state_and_delta(&store, parent_shard_uid, None, false)?.0
+        };
         let parent_memtries = Arc::new(RwLock::new(parent_memtries));
 
         for &(_child_shard_uid, retain_mode) in &children {
