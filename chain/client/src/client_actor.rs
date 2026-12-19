@@ -764,8 +764,7 @@ impl
             }
             near_client_primitives::types::SandboxMessage::SandboxFastForward(delta_height) => {
                 if self.fastforward_target_height.is_some() {
-                    return near_client_primitives::types::SandboxResponse::SandboxFastForwardFailed(
-                        "Consecutive fast_forward requests cannot be made while a current one is going on.".to_string());
+                    return near_client_primitives::types::SandboxResponse::SandboxFastForwardInProgress;
                 }
 
                 let Ok(head) = self.client.chain.head() else {

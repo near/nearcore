@@ -48,6 +48,8 @@ pub struct RpcSandboxFastForwardResponse {}
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "name", content = "info", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RpcSandboxFastForwardError {
+    #[error("Another fast_forward is in progress. Concurrent requests are not supported")]
+    FastForwardInProgress,
     #[error("The node reached its limits. Try again later. More details: {error_message}")]
     InternalError { error_message: String },
 }

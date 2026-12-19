@@ -2819,13 +2819,26 @@ impl JsonRpcHandler {
         near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError,
     > {
         use near_client_primitives::types::SandboxResponse;
+        use near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError;
 
-        self.client_sender
+        let response = self
+            .client_sender
             .send_async(near_client_primitives::types::SandboxMessage::SandboxFastForward(
                 fast_forward_request.delta_height,
             ))
             .await
             .map_err(RpcFrom::rpc_from)?;
+        // Return a rejection instead of polling below: the poll would wait for the fast-forward
+        // in progress and then report success for a request that was never applied.
+        match response {
+            SandboxResponse::SandboxFastForwardInProgress => {
+                return Err(RpcSandboxFastForwardError::FastForwardInProgress);
+            }
+            SandboxResponse::SandboxFastForwardFailed(error_message) => {
+                return Err(RpcSandboxFastForwardError::InternalError { error_message });
+            }
+            _ => {}
+        }
 
         // Hard limit the request to timeout at an hour, since fast forwarding can take a while,
         // where we can leave it to the rpc clients to set their own timeouts if necessary.
@@ -2851,17 +2864,12 @@ impl JsonRpcHandler {
         self.clock
             .timeout(Duration::seconds(3600), future)
             .await
-            .map_err(|_| {
-                near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
-                    error_message:
-                        "sandbox failed to fast forward within reasonable time of an hour"
-                            .to_string(),
-                }
+            .map_err(|_| RpcSandboxFastForwardError::InternalError {
+                error_message: "sandbox failed to fast forward within reasonable time of an hour"
+                    .to_string(),
             })?
-            .map_err(|err| {
-                near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardError::InternalError {
-                    error_message: format!("sandbox failed to fast forward due to: {:?}", err),
-                }
+            .map_err(|err| RpcSandboxFastForwardError::InternalError {
+                error_message: format!("sandbox failed to fast forward due to: {:?}", err),
             })?;
 
         Ok(near_jsonrpc_primitives::types::sandbox::RpcSandboxFastForwardResponse {})
