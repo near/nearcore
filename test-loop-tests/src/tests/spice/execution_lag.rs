@@ -221,7 +221,7 @@ fn test_spice_execution_catches_up_from_beyond_gc_window() {
     let shards_tracked_since_tail = shards_tracked_in_epochs(epoch_height_of(&tail_epoch_id));
     assert!(
         shards_with_state.is_subset(&shards_tracked_since_tail),
-        "State of {shards_with_state:?}, tracked since the GC tail: {shards_tracked_since_tail:?}"
+        "state of {shards_with_state:?}, tracked since the GC tail: {shards_tracked_since_tail:?}"
     );
     assert!(shards_with_state.len() < num_shards as usize, "GC removed no shard state");
 }
