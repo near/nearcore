@@ -6,6 +6,7 @@
 
 ### Non-protocol Changes
 
+* `sandbox_fast_forward` no longer stalls block production for up to minutes right after crossing an epoch boundary, and no longer aborts a node built with debug assertions on a `Doomslug::set_tip` assertion.
 * Removed the legacy static debug UI: the `/debug` landing page and `/debug/pages/{page}` catch-all are no longer served, and the `experimental_debug_pages_src_path` RPC config option is gone (nodes log a warning if it is still present in `config.json` and can have it removed). Use the React UI in `tools/debug-ui/` instead. The `/debug/api/*` and `/debug/client_config` JSON endpoints that the UI consumes are unchanged. ([#17180](https://github.com/near/nearcore/pull/17180))
 * Debug-API timestamps (fields of type `near_time::Utc` under `/debug/api/validator_status`) are now serialized as ISO-8601 strings instead of the `time` crate's default 9-element tuple. `ChunkCollection` also now carries an explicit `shard_id`. These endpoints have no stability guarantees and are intended for the debug UI only. ([#17180](https://github.com/near/nearcore/pull/17180))
 * Removed the unused `resharding_config` options `retry_delay`, `initial_delay` and `max_poll_time`. Nodes ignore them and log a warning about unrecognized fields; they can be deleted from `config.json`.
