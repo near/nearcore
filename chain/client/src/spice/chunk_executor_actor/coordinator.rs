@@ -72,8 +72,8 @@ pub struct ChunkExecutorActor {
     /// `ShardUId` so per-shard state can't be conflated across shard layouts.
     /// Each owns its own network-receipt buffer (no coordinator-side receipt state).
     per_shard_executors: HashMap<ShardUId, PerShardChunkExecutor>,
-    /// The final head's height when executors were last evicted: eviction runs when the final
-    /// head moves, see [`Self::reconcile_tracked_shards`].
+    /// The final execution head's height when executors were last evicted: eviction runs when the
+    /// final execution head moves, see [`Self::reconcile_tracked_shards`].
     last_eviction_height: BlockHeight,
 
     pub(crate) validator_signer: MutableValidatorSigner,
@@ -146,8 +146,8 @@ impl ChunkExecutorActor {
         // (writes go through `apply_chunk_postprocessing` with `ChunkPersistenceConfig`).
         let chain_store = store.chain_store();
         let last_eviction_height = chain_store
-            .final_head()
-            .map_or_else(|_| chain_store.get_genesis_height(), |final_head| final_head.height);
+            .spice_final_execution_head()
+            .map_or_else(|_| chain_store.get_genesis_height(), |head| head.height);
         Self {
             chain_store,
             transaction_validity_period: genesis.transaction_validity_period,
@@ -266,8 +266,8 @@ impl ChunkExecutorActor {
     /// rotating in next epoch must keep executing through the boundary so it can endorse,
     /// otherwise certification stalls at the rotation.
     ///
-    /// When the final head moves, evict the executors of shards that no block from the final head
-    /// up to the head applies, and tell the data distributor that the receipt proofs into them are
+    /// When the final execution head moves, evict the executors of shards that no block from the
+    /// final execution head up to the head applies, and tell the data distributor that the receipt proofs into them are
     /// no longer needed: the node applies them at no block from there on. A fork block can then
     /// never evict an executor the canonical chain needs. The apply-done handler's graceful-drop
     /// guard covers any in-flight apply that lands after eviction.
@@ -276,22 +276,22 @@ impl ChunkExecutorActor {
         for shard_uid in &tracked {
             self.get_or_create_per_shard_executor(*shard_uid);
         }
-        // Every block at or below the final execution head is executed in all its shards, so a
-        // shard only blocks above it still apply is needed. The chain's final head can be past
-        // blocks this node has not executed yet.
-        // Before execution has a final head, keep every executor.
-        let final_head = match self.chain_store.spice_final_execution_head() {
-            Ok(final_head) => final_head,
+        // Every block at or below the final execution head is executed in all its shards, so only
+        // the shards that some block above it applies are needed. The chain's final head can be
+        // past blocks this node has not executed yet. Before execution has a final head, keep
+        // every executor.
+        let final_execution_head = match self.chain_store.spice_final_execution_head() {
+            Ok(head) => head,
             Err(Error::DBNotFoundErr(_)) => return Ok(tracked),
             Err(err) => return Err(err),
         };
-        if final_head.height <= self.last_eviction_height {
+        if final_execution_head.height <= self.last_eviction_height {
             return Ok(tracked);
         }
 
         let mut applied = HashSet::new();
-        for block_hash in iter::once(final_head.last_block_hash)
-            .chain(self.chain_store.get_processed_descendants(&final_head)?)
+        for block_hash in iter::once(final_execution_head.last_block_hash)
+            .chain(self.chain_store.get_processed_descendants(&final_execution_head)?)
         {
             applied.extend(self.shard_tracker.tracked_shard_uids_this_or_next_epoch(
                 self.chain_store.get_block_header(&block_hash)?.prev_hash(),
@@ -311,7 +311,7 @@ impl ChunkExecutorActor {
                 change: NeedChange::NoLongerNeeded,
             });
         }
-        self.last_eviction_height = final_head.height;
+        self.last_eviction_height = final_execution_head.height;
 
         Ok(tracked)
     }

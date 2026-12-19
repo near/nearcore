@@ -1485,14 +1485,14 @@ fn gc_state(
     });
 
     // With spice, the chunk executor applies blocks behind the head. It still applies the shards
-    // tracked in any epoch from the final execution head's on, which may have no trie changes yet,
-    // so keep those too.
-    let final_execution_head =
-        match chain_store_update.store().chain_store().spice_final_execution_head() {
-            Ok(head) => Some(head),
-            Err(Error::DBNotFoundErr(_)) => None,
-            Err(err) => return Err(err),
-        };
+    // tracked in any epoch from the final execution head's epoch on, which may have no trie changes
+    // yet, so keep those too.
+    let store = chain_store_update.store();
+    let final_execution_head = match store.chain_store().spice_final_execution_head() {
+        Ok(head) => Some(head),
+        Err(Error::DBNotFoundErr(_)) => None,
+        Err(err) => return Err(err),
+    };
     if let Some(final_execution_head) = &final_execution_head {
         shards_to_cleanup.retain(|shard_uid| {
             !shard_tracker.cares_about_shard_this_or_next_epoch(
@@ -1504,14 +1504,13 @@ fn gc_state(
 
     // reverse iterate over the epochs starting from epoch of latest_block_hash upto gc_epoch
     // The current_block_hash is the hash of the last block in the current iteration epoch.
-    let store = chain_store_update.store();
     let mut current_block_hash = *epoch_manager.get_block_info(&latest_block_hash)?.hash();
     while &current_block_hash != last_block_hash_in_gc_epoch {
+        let epoch_block_info = epoch_manager.get_block_info(&current_block_hash)?;
         // An epoch the final execution head has not passed yet: keep the shards this node tracks
         // after its last block.
         if let Some(final_execution_head) = &final_execution_head {
-            let height = store.chain_store().get_block_header(&current_block_hash)?.height();
-            if height >= final_execution_head.height {
+            if epoch_block_info.height() >= final_execution_head.height {
                 shards_to_cleanup.retain(|shard_uid| {
                     !shard_tracker.cares_about_shard_this_or_next_epoch(
                         &current_block_hash,
@@ -1528,7 +1527,6 @@ fn gc_state(
         });
 
         // Go to the previous epoch last_block_hash
-        let epoch_block_info = epoch_manager.get_block_info(&current_block_hash)?;
         let epoch_first_block_hash = epoch_block_info.epoch_first_block();
         let epoch_first_block = store.chain_store().get_block_header(epoch_first_block_hash)?;
         current_block_hash = *epoch_first_block.prev_hash();

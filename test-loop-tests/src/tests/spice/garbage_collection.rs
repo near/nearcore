@@ -423,7 +423,7 @@ fn test_spice_executor_applies_shard_after_rotating_out() {
     let rotating = create_account_id("rotating");
     let schedule: Vec<Vec<ShardId>> =
         (0..num_epochs).map(|epoch_height| vec![ShardId::new(epoch_height % num_shards)]).collect();
-    let apply_result_delay: Arc<RwLock<Option<Duration>>> = Arc::new(RwLock::new(None));
+    let apply_result_delay = Arc::new(RwLock::new(Duration::ZERO));
     let mut env = TestLoopBuilder::new()
         .validators(1, 0)
         .num_shards(num_shards as usize)
@@ -439,26 +439,47 @@ fn test_spice_executor_applies_shard_after_rotating_out() {
             let apply_result_delay = apply_result_delay.clone();
             let rotating = rotating.clone();
             move |account_id| {
-                if account_id == &rotating { *apply_result_delay.read() } else { None }
+                if account_id == &rotating { *apply_result_delay.read() } else { Duration::ZERO }
             }
         })
         .build();
     env.runner_for_account(&rotating).run_until_new_epoch();
     env.runner_for_account(&rotating).run_until_new_epoch();
-    let epoch_start_height = {
+    let (rotated_out_shard_uid, last_height) = {
         let node = env.node_for_account(&rotating);
-        node.client().epoch_manager.get_epoch_start_height(&node.head().last_block_hash).unwrap()
+        let head = node.head();
+        let tracked =
+            node.client().shard_tracker.tracked_shard_uids(&head.prev_block_hash).unwrap();
+        let epoch_start_height =
+            node.client().epoch_manager.get_epoch_start_height(&head.last_block_hash).unwrap();
+        (tracked[0], epoch_start_height + epoch_length - 1)
     };
-    let next_epoch_start_height = epoch_start_height + epoch_length;
-    env.runner_for_account(&rotating).run_until_head_height(next_epoch_start_height - 2);
+    let next_epoch_start_height = last_height + 1;
+    env.runner_for_account(&rotating).run_until_head_height(last_height - 1);
 
-    // Apply: the results of the epoch's last applies arrive after the head enters the next
-    // epoch, where the node no longer tracks the shard.
+    // Apply: the result of the epoch's last apply arrives after the head enters the next epoch,
+    // where the node no longer tracks the shard.
     let block_production_delay = env.validator().client().config.min_block_production_delay.get();
-    *apply_result_delay.write() = Some(3 * block_production_delay);
-    env.runner_for_account(&rotating).run_until_head_height(next_epoch_start_height + 1);
-    *apply_result_delay.write() = None;
+    // Longer than the two blocks up to the next epoch's first block.
+    *apply_result_delay.write() = 3 * block_production_delay;
+    env.runner_for_account(&rotating).run_until_head_height(next_epoch_start_height);
+    assert!(env.node_for_account(&rotating).last_executed().height < last_height);
+    *apply_result_delay.write() = Duration::ZERO;
 
-    // Check: the node executes past the epoch switch.
-    env.runner_for_account(&rotating).run_until_executed_height(next_epoch_start_height + 1);
+    // Check: the node executes past the epoch switch, and drops the memtrie of the shard it
+    // rotated out of once its final execution head is in the next epoch.
+    env.runner_for_account(&rotating).run_until(
+        |node| {
+            let final_execution_head =
+                node.client().chain.chain_store().spice_final_execution_head().unwrap();
+            final_execution_head.height >= next_epoch_start_height
+        },
+        Duration::seconds(10),
+    );
+    let node = env.node_for_account(&rotating);
+    let tries = node.client().runtime_adapter.get_tries();
+    assert!(tries.get_memtries(rotated_out_shard_uid).is_none());
+    let tracked =
+        node.client().shard_tracker.tracked_shard_uids(&node.head().prev_block_hash).unwrap();
+    assert!(tries.get_memtries(tracked[0]).is_some());
 }

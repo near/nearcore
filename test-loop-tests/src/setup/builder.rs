@@ -90,7 +90,7 @@ pub(crate) struct TestLoopBuilder {
     /// runs `apply_chunks` and other async client computation); other
     /// per-node spawners still use the fixed test-loop default.
     task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
-    spice_apply_result_delay_fn: Option<Arc<dyn Fn(&AccountId) -> Option<Duration> + Send + Sync>>,
+    spice_apply_result_delay_fn: Option<Arc<dyn Fn(&AccountId) -> Duration + Send + Sync>>,
 }
 
 impl TestLoopBuilder {
@@ -138,7 +138,7 @@ impl TestLoopBuilder {
     /// meanwhile. `task_delay_fn` instead delays the start of the apply.
     pub(crate) fn spice_apply_result_delay_fn(
         mut self,
-        delay_fn: impl Fn(&AccountId) -> Option<Duration> + Send + Sync + 'static,
+        delay_fn: impl Fn(&AccountId) -> Duration + Send + Sync + 'static,
     ) -> Self {
         self.spice_apply_result_delay_fn = Some(Arc::new(delay_fn));
         self

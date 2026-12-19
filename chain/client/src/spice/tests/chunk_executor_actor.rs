@@ -1274,7 +1274,7 @@ fn released_shards(outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>) -> Vec<
 }
 
 #[spice_only_test]
-fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_final_execution_head_moves() {
+fn test_releasing_the_receipts_into_a_shard_evicted_once_the_final_execution_head_moves() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
     let genesis = actors[0].chain.genesis_block();
