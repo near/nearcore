@@ -177,16 +177,28 @@ mod tests {
     }
 
     #[test]
-    fn signatures_differ_for_distinct_non_crypto_hash() {
+    fn signatures_differ_for_distinct_compilation_hash() {
         let a = vm_config_with(VMKind::Wasmtime);
         let mut b_inner = Config::clone(a.as_ref());
-        // Tweak a limit that participates in `non_crypto_hash`.
-        b_inner.limit_config.max_total_log_length =
-            b_inner.limit_config.max_total_log_length.wrapping_add(1);
+        // Tweak a limit that participates in `compilation_hash`.
+        b_inner.limit_config.max_stack_height =
+            b_inner.limit_config.max_stack_height.wrapping_add(1);
         let b = Arc::new(b_inner);
-        // Sanity: vm_kind unchanged, but the hash should differ now.
+        // Sanity: vm_kind unchanged, but the signature should differ now.
         assert_eq!(a.vm_kind, b.vm_kind);
         assert!(cache_keys_differ(a, b));
+    }
+
+    #[test]
+    fn signatures_match_for_runtime_only_changes() {
+        let a = vm_config_with(VMKind::Wasmtime);
+        let mut b_inner = Config::clone(a.as_ref());
+        b_inner.limit_config.max_total_log_length =
+            b_inner.limit_config.max_total_log_length.wrapping_add(1);
+        b_inner.universal_accounts = !b_inner.universal_accounts;
+        b_inner.sha3_host_fns = !b_inner.sha3_host_fns;
+        let b = Arc::new(b_inner);
+        assert!(!cache_keys_differ(a, b));
     }
 
     #[test]

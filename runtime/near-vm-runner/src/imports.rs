@@ -90,6 +90,24 @@ macro_rules! imports {
                 $M!($( @in $mod : )? $( @as $name : )? $func < [ $( $arg_name : $arg_type ),* ] -> [ $( $returns ),* ] >);
             )*}
         }
+
+        /// Hashes the process-local host-function availability flags that gate linking in
+        /// `for_each_available_import!`. Used to key the in-memory `InstancePre` cache separately
+        /// from the compilation-only persistent cache key.
+        pub(crate) fn linked_imports_hash(config: &near_parameters::vm::Config) -> u64 {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
+            let _ = config;
+            $(
+                $(#[cfg(feature = $feature_name)])?
+                {
+                    $(config.$config_field.hash(&mut hasher);)?
+                }
+            )*
+            hasher.finish()
+        }
     }
 }
 
