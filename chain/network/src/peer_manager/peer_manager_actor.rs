@@ -5,16 +5,14 @@ use crate::client::{
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config;
 use crate::debug::{DebugStatus, GetDebugStatus};
-use crate::network_protocol::{self, T2MessageBody};
+use crate::network_protocol::T2MessageBody;
 use crate::network_protocol::{
-    Disconnect, Edge, PeerIdOrHash, PeerMessage, Ping, Pong, RawRoutedMessage, StateHeaderRequest,
-    StatePartRequest, StateRequestAck,
+    Disconnect, Edge, PeerIdOrHash, PeerMessage, PeerMessageKind, Ping, Pong, RawRoutedMessage,
+    StateRequestAck,
 };
 use crate::network_protocol::{SyncSnapshotHosts, T1MessageBody};
 use crate::peer_manager::connected_peers::ConnectedPeerState;
-use crate::peer_manager::network_state::{
-    NetworkState, PENDING_TIER3_REQUEST_TIMEOUT, STATE_SYNC_RESPONSE_BYTES, WhitelistNode,
-};
+use crate::peer_manager::network_state::{NetworkState, STATE_SYNC_RESPONSE_BYTES, WhitelistNode};
 use crate::peer_manager::network_transport::{NetworkTransport, PeerTransportStats};
 use crate::peer_manager::peer_store;
 use crate::peer_manager::tcp_transport::TcpTransport;
@@ -43,6 +41,7 @@ use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_primitives::genesis::GenesisId;
 use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
+use near_primitives::shard_layout::MAX_SUPPORTED_SHARDS;
 use near_primitives::state_sync::{PartOrHeader, StateRequestAckBody};
 use near_primitives::stateless_validation::partial_witness::VersionedPartialEncodedStateWitness;
 use near_primitives::types::ShardId;
@@ -50,7 +49,6 @@ use near_primitives::views::{
     ConnectionInfoView, EdgeView, KnownPeerStateView, NetworkGraphView, PeerStoreView,
     RecentOutboundConnectionsView, SnapshotHostInfoView, SnapshotHostsView,
 };
-use network_protocol::MAX_SHARDS_PER_SNAPSHOT_HOST_INFO;
 use rand::Rng;
 use rand::seq::{IteratorRandom, SliceRandom};
 use rand::thread_rng;
@@ -164,6 +162,9 @@ pub enum Event {
     HandshakeCompleted(crate::peer::peer_actor::HandshakeCompletedEvent),
     // Reported when the TCP connection has been closed.
     ConnectionClosed(crate::peer::peer_actor::ConnectionClosedEvent),
+    // Reported when a message is dropped because its body exceeds the decode memory limit of
+    // the kind in its header.
+    DecodeMemoryLimitExceeded(PeerMessageKind),
 }
 
 impl messaging::Actor for PeerManagerActor {
@@ -217,13 +218,12 @@ impl messaging::Actor for PeerManagerActor {
         // Periodically close idle Tier3 connections.
         self.handle.spawn("stop tier3 idle connections loop", {
             let clock = self.clock.clone();
-            let state = self.state.clone();
             let transport = self.transport.clone();
             let mut interval = time::Interval::new(clock.now(), TIER3_IDLE_CHECK_INTERVAL);
             async move {
                 loop {
                     interval.tick(&clock).await;
-                    Self::stop_tier3_idle_connections(&clock, &state, transport.as_ref());
+                    Self::stop_tier3_idle_connections(&clock, transport.as_ref());
                 }
             }
         });
@@ -590,30 +590,17 @@ impl PeerManagerActor {
         }
     }
 
-    /// TIER3 connections are established ad-hoc to transmit individual large messages.
+    /// TIER3 connections are opened by nodes requesting state from snapshot hosts.
     /// Here we terminate these "single-purpose" connections after an idle timeout.
     ///
-    /// When a TIER3 connection is established the intended message is already prepared in-memory,
-    /// so there is no concern of the timeout falling in between the handshake and the payload.
     /// A requester waits up to its `state_sync_p2p_timeout` (10s by default) for a host to answer
     /// requests sent over a connection it opened, so TIER3_IDLE_TIMEOUT is kept longer than that.
     ///
     /// A finer detail is that a message can still be lost if the other end closes the connection
     /// while it is in flight. For simplicity we accept this risk; network requests are understood
     /// as unreliable and the requesting node has retry logic anyway.
-    fn stop_tier3_idle_connections(
-        clock: &time::Clock,
-        state: &NetworkState,
-        transport: &dyn NetworkTransport,
-    ) {
-        let now = clock.now();
-        transport.stop_idle_tier3_connections(now, TIER3_IDLE_TIMEOUT);
-        // Clean up stale pending Tier3 request entries for peers that never connected back.
-        // retain() does a full scan of the map, but this is fine: the map is bounded by the
-        // number of in-flight state sync requests (typically tens at most).
-        state
-            .pending_tier3_requests
-            .retain(|_, sent_at| now - *sent_at <= PENDING_TIER3_REQUEST_TIMEOUT);
+    fn stop_tier3_idle_connections(clock: &time::Clock, transport: &dyn NetworkTransport) {
+        transport.stop_idle_tier3_connections(clock.now(), TIER3_IDLE_TIMEOUT);
     }
 
     /// Periodically monitor list of peers and:
@@ -670,7 +657,7 @@ impl PeerManagerActor {
                             .map_err(|err| anyhow::anyhow!("connect_to_peer: {err:?}"));
 
                         if let Err(ref err) = result {
-                            tracing::info!(target: "network", %err, %peer_info, "tier2 failed to connect");
+                            tracing::debug!(target: "network", %err, %peer_info, "tier2 failed to connect");
                         }
                         state.peer_store.peer_connection_attempt(&clock, &peer_info.id, result);
                     }.instrument(tracing::trace_span!(target: "network", "monitor_peers_trigger_connect"))
@@ -797,11 +784,8 @@ impl PeerManagerActor {
         );
     }
 
-    /// Sends a state request to the snapshot host selected for it. A host which advertises its
-    /// address is sent the request over Tier3. Hosts on older releases don't advertise their
-    /// address, so the request is routed to them over Tier2 with our own public address, and they
-    /// connect back to send the response over Tier3. This legacy path will be removed in a future
-    /// release. With `direct_state_requests_disabled`, the requests to all hosts are routed.
+    /// Sends a state request to the snapshot host selected for it, over Tier3 to the address
+    /// which the host advertises.
     fn send_state_request(
         &self,
         host: PeerId,
@@ -809,11 +793,10 @@ impl PeerManagerActor {
         sync_hash: CryptoHash,
         part_or_header: PartOrHeader,
     ) -> NetworkResponses {
-        if !self.state.config.direct_state_requests_disabled
-            && let Some(host_addr) =
-                self.state.snapshot_hosts.get_host_info(&host).and_then(|info| info.addr())
+        if let Some(host_addr) =
+            self.state.snapshot_hosts.get_host_info(&host).and_then(|info| info.addr())
         {
-            tracing::debug!(
+            tracing::trace!(
                 target: "network",
                 %shard_id,
                 ?sync_hash,
@@ -831,44 +814,15 @@ impl PeerManagerActor {
             );
             return NetworkResponses::SelectedDestination(host);
         }
-
-        let Some(addr) = *self.state.my_public_addr.read() else {
-            return NetworkResponses::MyPublicAddrNotKnown;
-        };
-        let body = match part_or_header {
-            PartOrHeader::Header => {
-                T2MessageBody::StateHeaderRequest(StateHeaderRequest { shard_id, sync_hash, addr })
-            }
-            PartOrHeader::Part { part_idx } => T2MessageBody::StatePartRequest(StatePartRequest {
-                shard_id,
-                sync_hash,
-                part_idx,
-                addr,
-            }),
-        };
-        let routed_message = self.state.sign_message(
-            &self.clock,
-            RawRoutedMessage { target: PeerIdOrHash::PeerId(host.clone()), body: body.into() },
-        );
-        self.state.pending_tier3_requests.insert(host.clone(), self.clock.now());
-        if !self.state.send_message_to_peer(
-            &self.clock,
-            tcp::Tier::T2,
-            routed_message,
-            self.transport.as_ref(),
-        ) {
-            self.state.pending_tier3_requests.remove(&host);
-            return NetworkResponses::RouteNotFound;
-        }
         tracing::debug!(
             target: "network",
             %shard_id,
             ?sync_hash,
             ?part_or_header,
             %host,
-            "requesting state from host"
+            "no address known for snapshot host"
         );
-        NetworkResponses::SelectedDestination(host)
+        NetworkResponses::NoDestinationsAvailable
     }
 
     /// Sends a state request to a snapshot host over a Tier3 connection, which is opened to the
@@ -1063,39 +1017,6 @@ impl PeerManagerActor {
                     PartOrHeader::Part { part_idx },
                 )
             }
-            NetworkRequests::StateRequestAck {
-                shard_id,
-                sync_hash,
-                part_or_header,
-                body,
-                peer_id,
-            } => {
-                let routed_message = self.state.sign_message(
-                    &self.clock,
-                    RawRoutedMessage {
-                        target: PeerIdOrHash::PeerId(peer_id.clone()),
-                        body: T2MessageBody::StateRequestAck(StateRequestAck {
-                            shard_id,
-                            sync_hash,
-                            part_or_header,
-                            body,
-                        })
-                        .into(),
-                    },
-                );
-
-                if !self.state.send_message_to_peer(
-                    &self.clock,
-                    tcp::Tier::T2,
-                    routed_message,
-                    &*self.transport,
-                ) {
-                    return NetworkResponses::RouteNotFound;
-                }
-
-                tracing::debug!(target: "network", %shard_id, ?sync_hash, ?part_or_header, ?body, %peer_id, "ack state request from host");
-                NetworkResponses::NoResponse
-            }
             NetworkRequests::SnapshotHostEvent(SnapshotHostEvent::ChainProgressed {
                 epoch_height,
             }) => {
@@ -1109,7 +1030,7 @@ impl PeerManagerActor {
             }) => {
                 // Don't send out snapshot host info with empty shards - there's nothing useful to advertise.
                 if shards.is_empty() {
-                    tracing::trace!(
+                    tracing::debug!(
                         target: "network",
                         "skipping snapshot host info broadcast: no shards available"
                     );
@@ -1127,19 +1048,19 @@ impl PeerManagerActor {
                     return NetworkResponses::NoResponse;
                 };
 
-                if shards.len() > MAX_SHARDS_PER_SNAPSHOT_HOST_INFO {
+                if shards.len() > MAX_SUPPORTED_SHARDS {
                     tracing::warn!(
                         shards_len = shards.len(),
-                        %MAX_SHARDS_PER_SNAPSHOT_HOST_INFO,
-                        "peer manager sending out a snapshot host info message with too many shards, list will be truncated, please adjust max_shards_per_snapshot_host_info constant"
+                        %MAX_SUPPORTED_SHARDS,
+                        "peer manager sending out a snapshot host info message with too many shards, list will be truncated, please adjust the MAX_SUPPORTED_SHARDS constant"
                     );
 
-                    // We can's send out more than MAX_SHARDS_PER_SNAPSHOT_HOST_INFO shards because other nodes would
+                    // We can's send out more than MAX_SUPPORTED_SHARDS shards because other nodes would
                     // ban us for abusive behavior. Let's truncate the shards vector by choosing a random subset of
-                    // MAX_SHARDS_PER_SNAPSHOT_HOST_INFO shard ids. Choosing a random subset slightly increases the chances
+                    // MAX_SUPPORTED_SHARDS shard ids. Choosing a random subset slightly increases the chances
                     // that other nodes will have snapshot sync information about all shards from some node.
                     shards = shards
-                        .choose_multiple(&mut rand::thread_rng(), MAX_SHARDS_PER_SNAPSHOT_HOST_INFO)
+                        .choose_multiple(&mut rand::thread_rng(), MAX_SUPPORTED_SHARDS)
                         .copied()
                         .collect();
                 }
@@ -1372,7 +1293,7 @@ impl PeerManagerActor {
                 chunk_validators,
                 versioned_witness,
             ) => {
-                let _span = tracing::debug_span!(target: "network",
+                let _span = tracing::trace_span!(target: "network",
                     "send partial_encoded_state_witness_forward",
                     height = versioned_witness.chunk_production_key().height_created,
                     shard_id = %versioned_witness.chunk_production_key().shard_id,
@@ -1514,24 +1435,6 @@ impl PeerManagerActor {
                 }
                 NetworkResponses::NoResponse
             }
-            NetworkRequests::SpiceContractCodeRequest(target, request) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeRequest(request).into(),
-                    &*self.transport,
-                );
-                NetworkResponses::NoResponse
-            }
-            NetworkRequests::SpiceContractCodeResponse(target, response) => {
-                self.state.send_message_to_account(
-                    &self.clock,
-                    &target,
-                    T1MessageBody::SpiceContractCodeResponse(response).into(),
-                    &*self.transport,
-                );
-                NetworkResponses::NoResponse
-            }
         }
     }
 
@@ -1628,7 +1531,6 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
             .start_timer();
 
         let state = self.state.clone();
-        let clock = self.clock.clone();
         let transport = self.transport.clone();
         self.handle.spawn("handle tier3 request",
             async move {
@@ -1639,11 +1541,11 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
 
                 // Process the request.
                 // Unconditionally produce an ack.
-                // Optionally produce a response to be sent over tier3.
+                // Optionally produce a response.
                 let (ack, maybe_tier3_response) = match request.body {
                     Tier3RequestBody::StateHeader(StateHeaderRequestBody { shard_id, sync_hash }) => {
                         let (ack, response) = if response_permit.is_none() {
-                            tracing::warn!(target: "network", ?request, "outgoing queue saturated; dropping state header response");
+                            tracing::debug!(target: "network", ?request, "outgoing queue saturated; dropping state header response");
                             metrics::MessageDropped::OutgoingQueueLimitExceeded
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
@@ -1661,7 +1563,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
-                                    tracing::error!(target: "network", ?request, ?err, "client failed to respond");
+                                    tracing::debug!(target: "network", ?request, ?err, "client failed to respond");
                                     (StateRequestAckBody::Error, None)
                                 }
                             }
@@ -1679,7 +1581,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                     }
                     Tier3RequestBody::StatePart(StatePartRequestBody { shard_id, sync_hash, part_idx }) => {
                         let (ack, response) = if response_permit.is_none() {
-                            tracing::warn!(target: "network", ?request, "outgoing queue saturated; dropping state part response");
+                            tracing::debug!(target: "network", ?request, "outgoing queue saturated; dropping state part response");
                             metrics::MessageDropped::OutgoingQueueLimitExceeded
                                 .inc_msg_type("VersionedStateResponse");
                             (StateRequestAckBody::Busy, None)
@@ -1697,7 +1599,7 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                                     (StateRequestAckBody::Error, None)
                                 }
                                 Err(err) => {
-                                    tracing::error!(target: "network", ?err, ?request, "client failed to respond");
+                                    tracing::debug!(target: "network", ?err, ?request, "client failed to respond");
                                     (StateRequestAckBody::Error, None)
                                 }
                             }
@@ -1715,25 +1617,12 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                     }
                 };
 
-                let sender: PeerId = request.peer_info.id.clone();
+                let sender = request.peer_id;
 
-                // Send an ack for the request
-                tracing::debug!(target: "network", ?ack, %sender, is_direct = request.is_direct, "ack state request from host");
-                if request.is_direct {
-                    if !transport.send_message(tcp::Tier::T3, sender.clone(), Arc::new(PeerMessage::StateRequestAck(ack))) {
-                        tracing::debug!(target: "network", sender = %sender, "failed to send ack, tier3 connection is closed");
-                    }
-                } else {
-                    let routed_message = state.sign_message(
-                        &clock,
-                        RawRoutedMessage {
-                            target: PeerIdOrHash::PeerId(sender.clone()),
-                            body: T2MessageBody::StateRequestAck(ack).into(),
-                        },
-                    );
-                    if !state.send_message_to_peer(&clock, tcp::Tier::T2, routed_message, transport.as_ref()) {
-                        tracing::debug!(target: "network", sender = %sender, "failed to route ack");
-                    }
+                // Send the ack and the response over the connection that the requester opened.
+                tracing::trace!(target: "network", ?ack, %sender, "ack state request from host");
+                if !transport.send_message(tcp::Tier::T3, sender.clone(), Arc::new(PeerMessage::StateRequestAck(ack))) {
+                    tracing::trace!(target: "network", sender = %sender, "failed to send ack, tier3 connection is closed");
                 }
 
                 let Some(tier3_response) = maybe_tier3_response else {
@@ -1742,19 +1631,6 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
                 // Safe to unwrap: maybe_tier3_response is only Some when we
                 // had a permit (the Busy branch above clears it).
                 let response_permit = response_permit.expect("permit set when response present");
-
-                // Establish a tier3 connection if we don't have one already. Direct requests are
-                // answered only over the connection that the requester opened.
-                let already_connected_t3 =
-                    state.peers.is_connected_on_tier(&sender, tcp::Tier::T3);
-                if !request.is_direct && !already_connected_t3 {
-                    if let Err(err) = transport
-                        .connect_to_peer(&clock, request.peer_info.clone(), tcp::Tier::T3)
-                        .await
-                    {
-                        tracing::debug!(target: "network", ?err, peer_info = %request.peer_info, "tier3 failed to connect");
-                    }
-                }
 
                 transport.send_message_with_permit(
                     tcp::Tier::T3,

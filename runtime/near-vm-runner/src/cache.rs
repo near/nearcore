@@ -112,11 +112,6 @@ pub struct CompiledContractInfo {
 }
 
 impl CompiledContractInfo {
-    /// size [bytes] of the source wasm module
-    pub fn wasm_size(&self) -> u64 {
-        self.wasm_bytes
-    }
-
     /// Size [bytes] of the compiled module.
     ///
     /// In case of compilation error, returns a heuristic minimum weight for the

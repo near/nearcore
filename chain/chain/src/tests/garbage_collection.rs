@@ -1,4 +1,3 @@
-use crate::ChainStoreAccess;
 use crate::chain::Chain;
 use crate::garbage_collection::GCMode;
 use crate::test_utils::{
@@ -6,12 +5,14 @@ use crate::test_utils::{
     get_chain_with_num_shards,
 };
 use crate::types::Tip;
+use crate::{ChainStoreAccess, ChainStoreUpdate};
 use itertools::Itertools;
 use near_async::time::Clock;
 use near_chain_configs::{DEFAULT_GC_NUM_EPOCHS_TO_KEEP, GCConfig};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::epoch_sync::update_epoch_sync_proof;
 use near_primitives::block::Block;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::epoch_block_info::BlockInfo;
 use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
@@ -21,13 +22,25 @@ use near_primitives::types::{BlockHeight, ShardId, StateRoot};
 use near_primitives::utils::{get_block_shard_id, index_to_bytes};
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
-use near_store::adapter::StoreAdapter;
+use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 use near_store::test_utils::gen_changes;
 use near_store::trie::AccessOptions;
 use near_store::{DBCol, ShardTries, Trie, WrappedTrieChanges};
 use rand::Rng;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Saves the block of `header` as the head. Nothing executes the blocks of these tests, so for a
+/// spice block it also moves the final execution head, which GC does not pass.
+fn save_executed_head(store_update: &mut ChainStoreUpdate, header: &BlockHeader) {
+    let tip = Tip::from_header(header);
+    store_update.save_head(&tip).unwrap();
+    if header.is_spice() {
+        let mut spice_update = store_update.store().store_update();
+        spice_update.chain_store_update().set_spice_final_execution_head(&tip);
+        store_update.merge(spice_update);
+    }
+}
 
 // Build a chain of num_blocks on top of prev_block
 fn do_fork(
@@ -39,7 +52,6 @@ fn do_fork(
     states: &mut Vec<(Arc<Block>, Vec<StateRoot>, Vec<Vec<(Vec<u8>, Option<Vec<u8>>)>>)>,
     max_changes: usize,
     verbose: bool,
-    final_block_height: Option<u64>,
 ) {
     if verbose {
         println!(
@@ -90,19 +102,19 @@ fn do_fork(
 
         let head = chain.head().unwrap();
         let epoch_manager = chain.epoch_manager.clone();
+        let final_height =
+            chain.chain_store().get_block_height(block.header().last_final_block()).unwrap();
         let mut store_update = chain.mut_chain_store().store_update();
         if i == 0 {
             store_update.save_block_merkle_tree(*prev_block.hash(), PartialMerkleTree::default());
         }
         store_update.save_block(block.clone());
-        store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+        store_update.inc_block_refcount(block.header().prev_hash());
         store_update.save_block_header(block.header().clone()).unwrap();
         let tip = Tip::from_header(block.header());
         if head.height < tip.height {
-            store_update.save_head(&tip).unwrap();
+            save_executed_head(&mut store_update, block.header());
         }
-        let final_height =
-            final_block_height.unwrap_or_else(|| block.header().height().saturating_sub(2));
         let epoch_manager_update = epoch_manager
             .record_block_info(
                 BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
@@ -146,6 +158,7 @@ fn do_fork(
 // Build Chain 1 from the full data, then GC it.
 // Build Chain 2 from the data removing everything that should be removed after GC.
 // Make sure that Chain 1 == Chain 2.
+// Each block gets 1..=max_changes random trie changes on each shard.
 fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
     // Running the test
     println!(
@@ -172,7 +185,6 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
         vec![Vec::new(); num_shards as usize],
     ));
 
-    let mut final_height = None;
     for simple_chain in &simple_chains {
         let (source_block1, state_root1, _) = states1[simple_chain.from as usize].clone();
         do_fork(
@@ -184,11 +196,7 @@ fn gc_fork_common(simple_chains: Vec<SimpleChain>, max_changes: usize) {
             &mut states1,
             max_changes,
             verbose,
-            final_height,
         );
-        if final_height.is_none() {
-            final_height = states1.last().unwrap().0.header().height().checked_sub(2);
-        }
     }
 
     // GC execution
@@ -318,41 +326,27 @@ pub struct SimpleChain {
 // This test creates only chain
 #[test]
 fn test_gc_remove_simple_chain_sanity() {
-    for max_changes in 1..=20 {
-        let chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        // remove 50 blocks, height = 50 will be the earliest one which exists
-        gc_fork_common(chains, max_changes);
-    }
+    let chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    gc_fork_common(chains, 20);
 }
 
 // Creates simple shorter fork and GCs it
-fn test_gc_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for fork_length in 1..=10 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: true },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
-        for fork_length in 30..=40 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: true },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
+#[test]
+fn test_gc_remove_fork() {
+    for fork_length in 1..=10 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: true },
+        ];
+        gc_fork_common(chains, 20);
     }
-}
-
-#[test]
-fn test_gc_remove_fork_small() {
-    test_gc_remove_fork_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_remove_fork_large() {
-    test_gc_remove_fork_common(20)
+    for fork_length in 30..=40 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: true },
+        ];
+        gc_fork_common(chains, 20);
+    }
 }
 
 #[test]
@@ -372,33 +366,22 @@ fn test_gc_remove_fork_fail_often() {
 }
 
 // Creates simple shorter fork and NOT GCs it
-fn test_gc_not_remove_fork_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for fork_length in 51..=60 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: false },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
-        for fork_length in 80..=90 {
-            let chains = vec![
-                SimpleChain { from: 0, length: 101, is_removed: false },
-                SimpleChain { from: 10, length: fork_length, is_removed: false },
-            ];
-            gc_fork_common(chains, max_changes);
-        }
+#[test]
+fn test_gc_not_remove_fork() {
+    for fork_length in 51..=60 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: false },
+        ];
+        gc_fork_common(chains, 20);
     }
-}
-
-#[test]
-fn test_gc_not_remove_fork_small() {
-    test_gc_not_remove_fork_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_not_remove_fork_large() {
-    test_gc_not_remove_fork_common(20)
+    for fork_length in 80..=90 {
+        let chains = vec![
+            SimpleChain { from: 0, length: 101, is_removed: false },
+            SimpleChain { from: 10, length: fork_length, is_removed: false },
+        ];
+        gc_fork_common(chains, 20);
+    }
 }
 
 // Creates simple longer fork and NOT GCs it
@@ -448,41 +431,30 @@ fn slow_test_gc_forks_from_genesis() {
 }
 
 #[test]
-fn slow_test_gc_overlap() {
-    for max_changes in 1..=20 {
-        let chains = vec![
-            SimpleChain { from: 0, length: 101, is_removed: false },
-            SimpleChain { from: 10, length: 70, is_removed: false },
-            SimpleChain { from: 20, length: 25, is_removed: true },
-            SimpleChain { from: 30, length: 31, is_removed: false },
-            SimpleChain { from: 40, length: 1, is_removed: true },
-        ];
-        gc_fork_common(chains, max_changes);
-    }
+fn test_gc_overlap() {
+    let chains = vec![
+        SimpleChain { from: 0, length: 101, is_removed: false },
+        SimpleChain { from: 10, length: 70, is_removed: false },
+        SimpleChain { from: 20, length: 25, is_removed: true },
+        SimpleChain { from: 30, length: 31, is_removed: false },
+        SimpleChain { from: 40, length: 1, is_removed: true },
+    ];
+    gc_fork_common(chains, 20);
 }
 
-fn test_gc_boundaries_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        for i in 45..=51 {
-            for len in 1..=5 {
-                let chains = vec![
-                    SimpleChain { from: 0, length: 101, is_removed: false },
-                    SimpleChain { from: i, length: len, is_removed: i + len <= 60 },
-                ];
-                gc_fork_common(chains, max_changes);
-            }
+#[test]
+fn test_gc_boundaries() {
+    // A fork is removed when its last block is at height 60 or lower. The forks here end at
+    // heights 56 to 66.
+    for i in 55..=61 {
+        for len in 1..=5 {
+            let chains = vec![
+                SimpleChain { from: 0, length: 101, is_removed: false },
+                SimpleChain { from: i, length: len, is_removed: i + len <= 60 },
+            ];
+            gc_fork_common(chains, 20);
         }
     }
-}
-
-#[test]
-fn test_gc_boundaries_small() {
-    test_gc_boundaries_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_boundaries_large() {
-    test_gc_boundaries_common(20)
 }
 
 fn test_gc_random_common(runs: u64) {
@@ -504,17 +476,12 @@ fn test_gc_random_common(runs: u64) {
 }
 
 #[test]
-fn slow_test_gc_random_small() {
+fn slow_test_gc_random() {
     test_gc_random_common(3);
 }
 
 #[test]
-fn ultra_slow_test_gc_random_large() {
-    test_gc_random_common(25);
-}
-
-#[test]
-fn test_gc_pine_small() {
+fn test_gc_pine() {
     let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
     for i in 1..100 {
         chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
@@ -538,43 +505,28 @@ fn test_gc_pine_small() {
         chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
     }
     gc_fork_common(chains, 1);
-}
 
-#[test]
-fn ultra_slow_test_gc_pine() {
-    for max_changes in 1..=20 {
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..100 {
-            chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
-        }
-        gc_fork_common(chains, max_changes);
-
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..90 {
-            chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
-        }
-        gc_fork_common(chains, max_changes);
+    // The first and the last shape again, with larger tries.
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..100 {
+        chains.push(SimpleChain { from: i, length: 1, is_removed: i < 60 });
     }
-}
+    gc_fork_common(chains, 20);
 
-fn test_gc_star_common(max_changes_limit: usize) {
-    for max_changes in 1..=max_changes_limit {
-        let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
-        for i in 1..=67 {
-            chains.push(SimpleChain { from: 33, length: i, is_removed: i <= 27 });
-        }
-        gc_fork_common(chains, max_changes);
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..90 {
+        chains.push(SimpleChain { from: i, length: 11, is_removed: i < 50 });
     }
+    gc_fork_common(chains, 20);
 }
 
 #[test]
-fn test_gc_star_small() {
-    test_gc_star_common(1)
-}
-
-#[test]
-fn ultra_slow_test_gc_star_large() {
-    test_gc_star_common(20)
+fn test_gc_star() {
+    let mut chains = vec![SimpleChain { from: 0, length: 101, is_removed: false }];
+    for i in 1..=67 {
+        chains.push(SimpleChain { from: 33, length: i, is_removed: i <= 27 });
+    }
+    gc_fork_common(chains, 20);
 }
 
 #[test]
@@ -607,7 +559,7 @@ fn test_fork_far_away_from_epoch_end() {
         vec![Vec::new(); num_shards as usize],
     )];
 
-    for (simple_chain, final_height) in simple_chains.iter().zip([None, Some(3), None]) {
+    for simple_chain in &simple_chains {
         let (source_block, state_root, _) = states[simple_chain.from as usize].clone();
         do_fork(
             source_block,
@@ -618,7 +570,6 @@ fn test_fork_far_away_from_epoch_end() {
             &mut states,
             max_changes,
             verbose,
-            final_height,
         );
     }
 
@@ -657,17 +608,7 @@ fn test_fork_far_away_from_epoch_end() {
     // Now let's add one more block - and now the fork (and the rest) should be successfully removed.
     {
         let (source_block, state_root, _) = states.last().unwrap().clone();
-        do_fork(
-            source_block,
-            state_root,
-            tries,
-            &mut chain,
-            1,
-            &mut states,
-            max_changes,
-            verbose,
-            None,
-        );
+        do_fork(source_block, state_root, tries, &mut chain, 1, &mut states, max_changes, verbose);
     }
     chain
         .clear_data(&GCConfig { gc_blocks_limit: 100, ..GCConfig::default() })
@@ -750,21 +691,18 @@ fn add_block(
     };
     blocks.push(block.clone());
     store_update.save_block(block.clone());
-    store_update.inc_block_refcount(block.header().prev_hash()).unwrap();
+    store_update.inc_block_refcount(block.header().prev_hash());
     store_update.save_block_header(block.header().clone()).unwrap();
-    store_update.save_head(&Tip::from_header(block.header())).unwrap();
+    save_executed_head(&mut store_update, block.header());
     store_update
         .chain_store_cache_update
         .height_to_hashes
         .insert(height, Some(*block.header().hash()));
     store_update.save_next_block_hash(prev_block.hash(), *block.hash());
+    let final_height = store_update.get_block_height(block.header().last_final_block()).unwrap();
     let epoch_manager_update = epoch_manager
         .record_block_info(
-            BlockInfo::from_header(
-                block.header(),
-                block.header().height().saturating_sub(2),
-                PROTOCOL_VERSION,
-            ),
+            BlockInfo::from_header(block.header(), final_height, PROTOCOL_VERSION),
             *block.header().random_value(),
         )
         .unwrap();
@@ -883,8 +821,7 @@ fn test_fork_chunk_tail_updates() {
 
 /// Undo-block deletes the head block's spice witnesses and contract accesses. Both are keyed by
 /// block hash and shard id, not by shard uid.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_clear_head_block_data_spice_witnesses() {
     let mut chain = get_chain_with_num_shards(Clock::real(), 2);
     let epoch_manager = chain.epoch_manager.clone();

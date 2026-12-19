@@ -253,8 +253,8 @@ impl ColdStoreActor {
 
         // For genesis height, pass empty tracked_shards to update_cold_db.
         // Genesis state is not captured in TrieChanges (it's written directly
-        // to the State column), so copy_state_from_store would fail the
-        // tracked shard assertion. We already copied genesis state above via
+        // to the State column), so update_cold_db would fail its check that
+        // every tracked shard is applied. We already copied genesis state above via
         // copy_state_to_cold.
         let effective_tracked_shards = if cold_head.is_none() { vec![] } else { tracked_shards };
 

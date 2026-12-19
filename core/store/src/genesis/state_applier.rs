@@ -140,7 +140,7 @@ impl<'a> AutoFlushingTrieUpdate<'a> {
 
     fn flush(&mut self) -> StateRoot {
         let Self { changes, state_root, state_update, .. } = self;
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             shard_uid=?self.shard_uid,
             %state_root,
@@ -183,7 +183,7 @@ impl GenesisStateApplier {
     ) {
         let mut postponed_receipts: Vec<Receipt> = vec![];
         let mut storage_computer = StorageComputer::new(&config.fees.storage_usage_config);
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing records…"
@@ -274,7 +274,7 @@ impl GenesisStateApplier {
             }
         });
 
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing account storage…"
@@ -290,7 +290,7 @@ impl GenesisStateApplier {
         }
 
         // Processing postponed receipts after we stored all received data
-        tracing::info!(
+        tracing::debug!(
             target: "runtime",
             ?shard_uid,
             "processing postponed receipts…"

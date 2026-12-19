@@ -679,6 +679,10 @@ fn common_rocksdb_options(rocksdb_config: &RocksDbConfig) -> Options {
         let parallelism =
             parallelism.unwrap_or_else(|| std::cmp::max(1, num_cpus::get() as i32 / 2));
         opts.increase_parallelism(parallelism);
+        // `max_subcompactions` is a DB-level option in RocksDB (it is ignored
+        // on column family options). It lets a compaction out of level 0,
+        // which cannot run next to another one, use several threads.
+        opts.set_max_subcompactions(rocksdb_config.max_subcompactions());
     }
     opts
 }
@@ -781,7 +785,8 @@ fn rocksdb_column_options(col: DBCol, store_config: &StoreConfig, temp: Temperat
         level_zero_file_num_compaction_trigger,
         level_zero_slowdown_writes_trigger,
         level_zero_stop_writes_trigger,
-        max_subcompactions,
+        // DB-level option, set in `common_rocksdb_options`.
+        max_subcompactions: _,
         target_file_size_base,
         max_write_buffer_number,
     } = RocksDbCfConfig::resolve_for_column(col, &store_config.rocksdb);
@@ -802,7 +807,6 @@ fn rocksdb_column_options(col: DBCol, store_config: &StoreConfig, temp: Temperat
     opts.set_level_zero_file_num_compaction_trigger(level_zero_file_num_compaction_trigger);
     opts.set_level_zero_slowdown_writes_trigger(level_zero_slowdown_writes_trigger);
     opts.set_level_zero_stop_writes_trigger(level_zero_stop_writes_trigger);
-    opts.set_max_subcompactions(max_subcompactions);
     opts.set_target_file_size_base(target_file_size_base.as_u64());
     opts.set_max_write_buffer_number(max_write_buffer_number);
 
@@ -1111,6 +1115,53 @@ mod tests {
             assert_eq!(rocksdb.get_raw_bytes(DBCol::State, &[1; 8]), None);
             assert_eq!(store.get(DBCol::State, &[1; 8]), None);
         }
+    }
+
+    /// Reads a DB option from the OPTIONS file RocksDB writes when it opens
+    /// the database, i.e. the value the database really runs with.
+    fn effective_db_option(rocksdb: &RocksDB, name: &str) -> String {
+        let options_file = std::fs::read_dir(rocksdb.db.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name().unwrap().to_str().is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("no OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        let db_options = options.split("[CFOptions").next().unwrap();
+        let prefix = format!("{name}=");
+        db_options
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("{name} is not in the DB options"))
+            .to_string()
+    }
+
+    /// `max_subcompactions` is a DB-level option: check that the value asked
+    /// for in the config reaches the open database.
+    #[test]
+    fn test_max_subcompactions_is_effective() {
+        // Not set with single_thread_rocksdb: subcompactions are extra threads.
+        if cfg!(feature = "single_thread_rocksdb") {
+            return;
+        }
+        let open = |config: &StoreConfig| {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = NodeStorage::opener(dir.path(), config, None, None).open().unwrap();
+            let store = storage.get_hot_store();
+            let rocksdb = unsafe { convert_db_to_rocksdb(store.database()) };
+            effective_db_option(rocksdb, "max_subcompactions")
+        };
+
+        let mut config = StoreConfig::test_config();
+        assert_eq!(open(&config), "2");
+
+        config.rocksdb.cf_high_load_overrides = Some(crate::config::RocksDbCfOverrides {
+            max_subcompactions: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(open(&config), "5");
     }
 
     #[test]

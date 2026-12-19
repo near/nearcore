@@ -86,7 +86,7 @@ async fn fetch_nonce(
             block_reference: BlockReference::Finality(Finality::None),
             request: QueryRequest::ViewAccessKey {
                 account_id: account_id.clone(),
-                public_key: public_key.clone(),
+                public_key: public_key.into(),
             },
         })
         .await

@@ -21,8 +21,7 @@ use std::sync::Arc;
 const NUM_SHARDS: usize = 4;
 
 /// This test checks that the genesis congestion control info is saved into DB and not cleaned during GC,
-/// so that client can use it to bootstrap the genesis congestion control info after restarting.
-/// Restarting is the node is not checked here but in python/nayduck tests.
+/// and that a node restarted after GC uses it to bootstrap congestion control.
 #[test]
 fn test_congestion_control_genesis_bootstrap() {
     init_test_logger();
@@ -32,7 +31,7 @@ fn test_congestion_control_genesis_bootstrap() {
     let accounts = ["test0", "test1"];
     let clients: Vec<AccountId> = accounts.iter().map(|account| account.parse().unwrap()).collect();
 
-    let epoch_length = 100;
+    let epoch_length = 5;
     let boundary_accounts =
         ["account3", "account5", "account7"].iter().map(|a| a.parse().unwrap()).collect();
     let shard_layout = ShardLayout::multi_shard_custom(boundary_accounts, 1);
@@ -52,12 +51,36 @@ fn test_congestion_control_genesis_bootstrap() {
         .genesis(genesis)
         .epoch_config_store(epoch_config_store)
         .clients(clients.clone())
+        .gc_num_epochs_to_keep(2)
         .build();
 
-    env.test_loop.run_for(Duration::seconds(5));
-
+    // Run until GC has removed the blocks of the first epoch.
+    env.node_runner(0).run_until(|node| node.tail() > epoch_length, Duration::seconds(30));
     for i in 0..clients.len() {
         check_genesis_congestion_info_in_store(&mut env.node_mut(i).client_actor().client);
+    }
+
+    // Restart the block producer, which tracks every shard. It keeps executing blocks, and every
+    // shard still has no congestion.
+    let identifier = env.node_datas[0].identifier.clone();
+    let node_state = env.kill_node(&identifier);
+    let restarted = env.restart_node(&format!("{identifier}-restart"), node_state);
+    let height = env.node(restarted).head().height;
+    env.node_runner(restarted).run_until_executed_height(height + epoch_length);
+    let node = env.node(restarted);
+    let executed = node.last_executed();
+    let shard_layout = node.client().epoch_manager.get_shard_layout(&executed.epoch_id).unwrap();
+    for shard_uid in shard_layout.shard_uids() {
+        let chunk_extra = node
+            .client()
+            .chain
+            .chain_store()
+            .get_chunk_extra(&executed.last_block_hash, &shard_uid)
+            .unwrap();
+        let congestion_info = chunk_extra.congestion_info();
+        assert_eq!(congestion_info.buffered_receipts_gas(), 0, "{shard_uid}");
+        assert_eq!(congestion_info.delayed_receipts_gas(), 0, "{shard_uid}");
+        assert_eq!(congestion_info.receipt_bytes(), 0, "{shard_uid}");
     }
 }
 

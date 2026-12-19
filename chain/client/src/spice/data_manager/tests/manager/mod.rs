@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 mod batching;
+mod code;
 mod delivery;
 mod encoded_length;
 mod lifecycle;
@@ -49,12 +50,24 @@ impl SpiceDataManager {
     fn receive_from(
         &mut self,
         sender: &AccountId,
-        id: &DataId,
+        id: &CodedId,
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
         let signer = create_test_signer(sender.as_str());
-        self.on_parts_received(signed_by(&signer, id, commitment, parts))
+        self.receive(signed_by(&signer, id, commitment, parts))
+    }
+
+    /// `parts` for `id`, signed by `sender`'s test signer, as the wire module checks them.
+    fn verify_from(
+        &self,
+        sender: &AccountId,
+        id: &CodedId,
+        commitment: &SpiceDataCommitment,
+        parts: Vec<SpiceDataPart>,
+    ) -> Result<Authenticated<ReceivedData>, WireError> {
+        let signer = create_test_signer(sender.as_str());
+        self.verify(signed_by(&signer, id, commitment, parts))
     }
 }
 
@@ -67,18 +80,20 @@ fn own_ordinal_pulls() -> BTreeMap<AccountId, BTreeSet<u64>> {
         .collect()
 }
 
-type WantsByProducer = BTreeMap<AccountId, BTreeMap<DataId, BTreeSet<u64>>>;
+type WantsByProducer = BTreeMap<AccountId, BTreeMap<CodedId, BTreeSet<u64>>>;
 
 fn by_producer(requests: Vec<PullRequest>) -> WantsByProducer {
     let mut by_producer = WantsByProducer::new();
-    for PullRequest { producer, wants } in requests {
+    for request in requests {
+        let PullRequest { producer, wants, codes } = request;
+        assert!(codes.is_empty(), "code wants to {producer}: {codes:?}");
         assert!(by_producer.insert(producer, wants).is_none(), "two requests to one producer");
     }
     by_producer
 }
 
 /// The requests for `id`, as `producer -> ordinals`.
-fn wants_for(requests: Vec<PullRequest>, id: &DataId) -> BTreeMap<AccountId, BTreeSet<u64>> {
+fn wants_for(requests: Vec<PullRequest>, id: &CodedId) -> BTreeMap<AccountId, BTreeSet<u64>> {
     by_producer(requests)
         .into_iter()
         .filter_map(|(producer, mut wants)| Some((producer, wants.remove(id)?)))
@@ -274,37 +289,47 @@ impl TestManager {
         self.manager
             .items
             .ids_in(..)
-            .filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)))
+            .filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
             .map(|(height, _)| height)
             .sorted()
             .dedup()
             .collect()
     }
 
-    fn is_tracking(&self, id: &DataId) -> bool {
+    fn is_tracking(&self, id: &CodedId) -> bool {
         self.manager.is_tracking(id)
     }
 
-    fn pulling_from(&self, id: &DataId) -> HashSet<AccountId> {
+    fn pulling_from(&self, id: &CodedId) -> HashSet<AccountId> {
         self.manager.pulls.pulling_from(id, self.clock.now())
     }
 
-    fn is_pullable(&self, id: &DataId) -> bool {
+    fn is_pullable(&self, id: &CodedId) -> bool {
         self.manager.items.is_pullable(id)
     }
 
+    fn is_done(&self, id: &CodedId) -> bool {
+        self.manager.items.is_marked_done(id)
+    }
+
     /// Asserts no item and no index entry is left for `id`.
-    fn assert_forgotten(&self, id: &DataId) {
+    fn assert_forgotten(&self, id: &CodedId) {
         assert!(!self.is_tracking(id));
         assert!(!self.manager.items.ids_in(..).any(|(_, indexed)| indexed == id));
         assert!(!self.is_pullable(id));
         assert!(!self.manager.pulls.holds_state_for(id));
         assert!(!self.manager.delivered_items.contains_key(id));
-        assert!(!self.manager.items.done_ids_in(..).any(|indexed| indexed == id));
+        assert!(
+            !self
+                .manager
+                .items
+                .done_receipt_proofs_in(..)
+                .any(|indexed| CodedId::ReceiptProof(indexed.clone()) == *id)
+        );
     }
 
     /// Tracks `block` and returns the id of the one proof the policy needs from it.
-    fn track_needed_proof(&mut self, block: &Block) -> DataId {
+    fn track_needed_proof(&mut self, block: &Block) -> CodedId {
         self.track_block(block);
         receipt_id(block, 0, 1)
     }
@@ -325,7 +350,7 @@ impl TestManager {
     fn push_and_assert_collecting(
         &mut self,
         sender: &AccountId,
-        id: &DataId,
+        id: &CodedId,
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) {
@@ -334,27 +359,28 @@ impl TestManager {
     }
 
     /// Delivers enough parts of `data` from `sender` to decode `id`.
-    fn deliver(&mut self, sender: &AccountId, id: &DataId, data: &SpiceData) {
+    fn deliver(&mut self, sender: &AccountId, id: &CodedId, data: &SpiceData) {
         let (commitment, mut parts) = encode_to_wire(&encoder(), data);
         parts.truncate(DATA_PARTS);
         let result = self.manager.receive_from(sender, id, &commitment, parts).unwrap();
         assert_matches!(result, PartsOutcome::Decoded(decoded) if decoded == decoded_data(id, data.clone()));
     }
 
-    fn item(&self, id: &DataId) -> &FetchItem {
-        self.manager.items.get(id).unwrap_or_else(|| panic!("no item for {id:?}"))
+    fn coded_item(&self, id: &CodedId) -> &CodedItem {
+        self.manager.items.coded(id).unwrap_or_else(|| panic!("no item for {id:?}"))
     }
 
-    fn bound_commitment(&self, id: &DataId, producer: &AccountId) -> Option<&SpiceDataCommitment> {
-        let item = self.item(id);
+    fn bound_commitment(&self, id: &CodedId, producer: &AccountId) -> Option<&SpiceDataCommitment> {
+        let item = self.coded_item(id);
         let index = item
             .producer_index(producer)
             .unwrap_or_else(|| panic!("{producer} is not a producer of {id:?}"));
         item.producers[index].commitment.as_ref()
     }
 
-    fn tracker(&self, id: &DataId, commitment: &SpiceDataCommitment) -> &CodedTracker {
-        match self.item(id).commitments().and_then(|commitments| commitments.get(commitment)) {
+    fn tracker(&self, id: &CodedId, commitment: &SpiceDataCommitment) -> &CodedTracker {
+        let item = self.coded_item(id);
+        match item.commitments().and_then(|commitments| commitments.get(commitment)) {
             Some(CommitmentState::Tracking(tracker)) => tracker,
             other => panic!("commitment is not tracked: {other:?}"),
         }
@@ -362,7 +388,7 @@ impl TestManager {
 }
 
 /// One item from each of `blocks`, tracked and made pullable.
-fn pullable_items(manager: &mut TestManager, blocks: &[Arc<Block>]) -> Vec<DataId> {
+fn pullable_items(manager: &mut TestManager, blocks: &[Arc<Block>]) -> Vec<CodedId> {
     let ids = blocks.iter().map(|block| manager.track_needed_proof(block)).collect();
     manager.certify_up_to(blocks.last().unwrap().header().height());
     ids
@@ -381,7 +407,7 @@ fn needed_receipt_ids(
     shard_tracker: &ShardTracker,
     me: &AccountId,
     block: &Block,
-) -> HashSet<DataId> {
+) -> HashSet<CodedId> {
     receipt_proof::needed_items(
         chain.epoch_manager.as_ref(),
         shard_tracker,
@@ -391,4 +417,28 @@ fn needed_receipt_ids(
     .unwrap()
     .into_iter()
     .collect()
+}
+
+/// Moves the stored header head into a new epoch in which `producer` also produces shard 0.
+fn move_header_head_to_epoch_where_producing_shard_0(chain: &Chain, producer: &AccountId) {
+    let epoch_id = EpochId(hash(b"reassigned"));
+    let shard_index = info_shard_index(chain, 0);
+    store_epoch(chain, &epoch_id, |info| {
+        let index = info.validator_to_index[producer];
+        info.chunk_producers_settlement[shard_index].push(index);
+    });
+    let mut header_head = Tip::from_header(
+        &chain.get_block_header(&chain.header_head().unwrap().last_block_hash).unwrap(),
+    );
+    header_head.epoch_id = epoch_id;
+    header_head.next_epoch_id = epoch_id;
+    let mut store_update = chain.chain_store.store().store_update();
+    store_update.chain_store_update().set_header_head(&header_head);
+    store_update.commit();
+}
+
+/// The index of `shard` in the test chains' layout.
+fn info_shard_index(chain: &Chain, shard: u64) -> usize {
+    let shard_layout = chain.epoch_manager.get_shard_layout(&EpochId::default()).unwrap();
+    shard_layout.get_shard_index(ShardId::new(shard)).unwrap()
 }

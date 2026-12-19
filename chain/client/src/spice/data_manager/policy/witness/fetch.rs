@@ -1,7 +1,8 @@
-use crate::spice::data_manager::DataId;
-use near_chain::spice::all_stake_fallback::{fallback_eligible, is_fallback_only_chunk};
+use crate::spice::data_manager::CodedId;
+use crate::spice::data_manager::certification;
+use near_chain::spice::all_stake_fallback::ChunkRecipients;
 use near_chain::spice::chunk_application::shards_applied_itself;
-use near_chain::spice::core::{get_last_certified_block_header, get_uncertified_chunks};
+use near_chain::spice::core::get_uncertified_chunks;
 use near_chain::{Block, Error};
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
@@ -12,7 +13,6 @@ use near_primitives::utils::{get_endorsements_key, get_execution_results_key};
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::{DBCol, Store};
-use std::sync::Arc;
 
 /// The witnesses of `block` that `me` validates without applying the chunk itself: as a
 /// designated validator, or as any validator of the epoch for a chunk only the all-stake fallback
@@ -22,7 +22,7 @@ pub(crate) fn needed_items(
     shard_tracker: &ShardTracker,
     me: Option<&AccountId>,
     block: &BlockHeader,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let Some(me) = me else {
         return Ok(Vec::new());
     };
@@ -36,11 +36,8 @@ pub(crate) fn needed_items(
         if applied_itself.contains(&shard_id) {
             continue;
         }
-        let designated = epoch_manager
-            .get_chunk_validator_assignments(block.epoch_id(), shard_id, block.height())?
-            .contains(me);
-        if designated || is_fallback_only_chunk(epoch_manager, block, shard_id)? {
-            ids.push(DataId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
+        if ChunkRecipients::at_production(epoch_manager, block, shard_id)?.contains(me) {
+            ids.push(CodedId::Witness(SpiceChunkId { block_hash: *block.hash(), shard_id }));
         }
     }
     Ok(ids)
@@ -95,18 +92,10 @@ fn is_epoch_validator(
     }
 }
 
-/// The lowest height whose witnesses may still be needed: the one above the last block certified
-/// as of the final head, since every chunk at or below that block is certified.
+/// The lowest height whose witnesses may still be needed: the lowest uncertified height, since a
+/// certified chunk's witness is not.
 pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<BlockHeight, Error> {
-    Ok(last_certified_as_of_final_head(chain_store)?.height() + 1)
-}
-
-/// The last block certified as of the final head.
-pub(crate) fn last_certified_as_of_final_head(
-    chain_store: &ChainStoreAdapter,
-) -> Result<Arc<BlockHeader>, Error> {
-    let final_head = chain_store.final_head()?;
-    get_last_certified_block_header(chain_store, &final_head.last_block_hash)
+    certification::lowest_uncertified_height(chain_store)
 }
 
 /// Whether witnesses are pushed to `me`: to any node with an account.
@@ -134,7 +123,7 @@ pub(crate) fn made_pullable_by(
     epoch_manager: &dyn EpochManagerAdapter,
     me: &AccountId,
     block: &Block,
-) -> Result<Vec<DataId>, Error> {
+) -> Result<Vec<CodedId>, Error> {
     let parent = chain_store.get_block_header(block.header().prev_hash())?;
     let mut ids = Vec::new();
     for chunk_info in get_uncertified_chunks(chain_store, parent.hash())? {
@@ -147,23 +136,20 @@ pub(crate) fn made_pullable_by(
             tracing::error!(target: "spice_data_distribution", ?chunk_id, "uncertified chunk's block header is missing");
             continue;
         };
-        let designated = epoch_manager
-            .get_chunk_validator_assignments(header.epoch_id(), chunk_id.shard_id, header.height())?
-            .contains(me);
-        if designated
-            || fallback_eligible(epoch_manager, &header, &chunk_info, parent.height() + 1)?
-        {
-            ids.push(DataId::Witness(chunk_info.chunk_id));
+        let recipients =
+            ChunkRecipients::carried_at(epoch_manager, &header, &chunk_info, parent.height() + 1)?;
+        if recipients.contains(me) {
+            ids.push(CodedId::Witness(chunk_info.chunk_id));
         }
     }
     Ok(ids)
 }
 
 /// The witnesses whose chunks `block` certifies.
-pub(crate) fn certified_by(block: &Block) -> Vec<DataId> {
+pub(crate) fn certified_by(block: &Block) -> Vec<CodedId> {
     block
         .spice_core_statements()
         .iter_execution_results()
-        .map(|(chunk_id, _)| DataId::Witness(chunk_id.clone()))
+        .map(|(chunk_id, _)| CodedId::Witness(chunk_id.clone()))
         .collect()
 }

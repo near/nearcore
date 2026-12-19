@@ -278,6 +278,8 @@ pub struct Chain {
     pub runtime_adapter: Arc<dyn RuntimeAdapter>,
     pub state_sync_adapter: ChainStateSyncAdapter,
     pub(crate) orphans: OrphanBlockPool,
+    /// The sync hash block, kept while state sync runs. See `save_state_sync_block`.
+    state_sync_block: Option<MaybeValidated<Arc<Block>>>,
     pub blocks_with_missing_chunks: MissingChunksPool<Orphan>,
     pub optimistic_block_chunks: OptimisticBlockChunksPool,
     pub blocks_pending_execution: PendingBlocksPool<Orphan>,
@@ -447,6 +449,7 @@ impl Chain {
             runtime_adapter,
             state_sync_adapter,
             orphans: OrphanBlockPool::new(),
+            state_sync_block: None,
             blocks_with_missing_chunks: MissingChunksPool::new(),
             optimistic_block_chunks: OptimisticBlockChunksPool::new(),
             blocks_pending_execution: PendingBlocksPool::new(),
@@ -636,6 +639,7 @@ impl Chain {
             runtime_adapter,
             state_sync_adapter,
             orphans: OrphanBlockPool::new(),
+            state_sync_block: None,
             blocks_with_missing_chunks: MissingChunksPool::new(),
             optimistic_block_chunks: OptimisticBlockChunksPool::new(),
             blocks_pending_execution: PendingBlocksPool::new(),
@@ -669,10 +673,6 @@ impl Chain {
             #[cfg(feature = "test_features")]
             adv_corrupt_state_sync_chunk_extra: false,
         })
-    }
-
-    pub fn adv_disable_doomslug(&mut self) {
-        self.doomslug_threshold_mode = DoomslugThresholdMode::NoApprovals
     }
 
     pub fn compute_bp_hash(
@@ -724,17 +724,19 @@ impl Chain {
         create_light_client_block_view(&final_block_header, chain_store, Some(next_block_producers))
     }
 
-    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) {
-        if self.chain_store.get_block(block.hash()).is_ok() {
-            return;
-        }
-        let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
+    /// Keeps the sync hash block until state sync is done: it cannot be processed
+    /// before its parent's state is there. Replaces a block kept for an earlier
+    /// sync hash.
+    pub fn save_state_sync_block(&mut self, block: MaybeValidated<Arc<Block>>) {
+        self.state_sync_block = Some(block);
+    }
 
-        chain_store_update.save_block(block.into_inner());
-        // We don't need to increase refcount for `prev_hash` at this point
-        // because this is the block before State Sync.
-
-        chain_store_update.commit();
+    /// The block kept by `save_state_sync_block`, if it is the block of `sync_hash`.
+    pub fn state_sync_block(&self, sync_hash: &CryptoHash) -> Option<&Arc<Block>> {
+        self.state_sync_block
+            .as_ref()
+            .map(|block| block.get_inner())
+            .filter(|block| block.hash() == sync_hash)
     }
 
     fn save_block_hash_processed(&mut self, block_hash: CryptoHash) {
@@ -1058,6 +1060,12 @@ impl Chain {
 
             if ProtocolFeature::Spice.enabled(epoch_protocol_version) {
                 validate_spice_chunk_endorsements_in_header(header)?;
+                // With spice chunks don't contain prev_state_roots, so the block producer sets
+                // the header state root to the default hash.
+                // TODO(spice): check against the state root of the appropriate executed block.
+                if header.prev_state_root() != &CryptoHash::default() {
+                    return Err(Error::InvalidStateRoot);
+                }
             } else {
                 validate_chunk_endorsements_in_header(self.epoch_manager.as_ref(), header)?;
             }
@@ -1561,8 +1569,21 @@ impl Chain {
             return Ok(());
         }
 
+        let final_height = self
+            .header_head()
+            .and_then(|head| self.get_block_header(&head.last_block_hash))
+            .and_then(|head_header| {
+                self.chain_store.get_block_height(head_header.last_final_block())
+            })
+            .unwrap_or(0);
+
         // Validate header and then add to the chain.
         for header in &headers {
+            // Ignore headers below the final height, they can never become final anyway, it would
+            // be wasted effort to process them.
+            if header.height() <= final_height {
+                continue;
+            }
             match self.check_block_header_known(header) {
                 BlockKnowledge::Unknown => {}
                 BlockKnowledge::Known(_) => continue,
@@ -1617,7 +1638,7 @@ impl Chain {
     }
 
     /// Set the new head after state sync was completed.
-    /// Check for potentially unlocked orphans after this update.
+    /// Start processing the sync block and the orphans unlocked by this update.
     #[instrument(
         level = "debug",
         target = "sync",
@@ -1646,7 +1667,7 @@ impl Chain {
 
         let new_tail = tail_block.header().height();
         let new_chunk_tail = tail_block.chunks().min_height_included().unwrap();
-        tracing::debug!(target: "sync", ?new_tail, ?new_chunk_tail, "adjusting tail for sync blocks");
+        tracing::trace!(target: "sync", ?new_tail, ?new_chunk_tail, "adjusting tail for sync blocks");
 
         // The sync block is processed next. It starts from its parent's uncertified chunks and
         // credits its parent's endorsements against its grandparent's, and this node processed
@@ -1710,9 +1731,22 @@ impl Chain {
         // separately. Otherwise its window stays where the head was before the sync.
         self.blocks_delay_tracker.update_head(tip.height);
 
-        // Check if there are any orphans unlocked by this state sync.
         // We can't fail beyond this point because the caller will not process accepted blocks
         //    and the blocks with missing chunks if this method fails
+        let state_sync_block =
+            self.state_sync_block.take().filter(|block| block.hash() == &sync_hash);
+        if let Some(block) = state_sync_block {
+            let res = self.start_process_block_async(
+                block,
+                Provenance::NONE,
+                block_processing_artifacts,
+                apply_chunks_done_sender.clone(),
+            );
+            if let Err(err) = res {
+                tracing::debug!(target: "sync", ?sync_hash, ?err, "failed to start processing the sync block");
+            }
+        }
+        // Check if there are any orphans unlocked by this state sync.
         self.check_orphans(prev_hash, block_processing_artifacts, apply_chunks_done_sender);
         Ok(())
     }
@@ -2887,12 +2921,12 @@ impl Chain {
         let sync_block = match self.get_block(&sync_hash) {
             Ok(block) => block,
             Err(err @ Error::DBNotFoundErr(_)) => {
-                // The sync block is held in the orphan pool until every shard finishes, so it is
-                // not in the store yet when finalization runs.
-                let Some(orphan) = self.orphans.get(&sync_hash) else {
+                // The sync block is kept in memory until every shard finishes, so it is not in
+                // the store yet when finalization runs.
+                let Some(block) = self.state_sync_block(&sync_hash) else {
                     return Err(err);
                 };
-                Arc::clone(orphan.block.get_inner())
+                Arc::clone(block)
             }
             Err(err) => return Err(err),
         };
@@ -3101,45 +3135,16 @@ impl Chain {
     /// For a given previous block header and current block, return information
     /// about block necessary for processing shard update.
     /// TODO(#10584): implement the same method for OptimisticBlock.
-    pub fn get_apply_chunk_block_context_from_block_header(
-        block_header: &BlockHeader,
-        chunks: &Chunks,
-        prev_block_header: &BlockHeader,
-        is_new_chunk: bool,
-    ) -> ApplyChunkBlockContext {
-        // For old chunks, gas price is taken from the current block by mistake.
-        // Preserved for backwards compatibility.
-        let gas_price = if is_new_chunk {
-            prev_block_header.next_gas_price()
-        } else {
-            // TODO(#10584): next_gas_price should be Some() if derived from
-            // Block and None if derived from OptimisticBlock. Attempt to take
-            // next_gas_price since OptimisticBlock enabled must fail.
-            block_header.next_gas_price()
-        };
-
-        let congestion_info = chunks.block_congestion_info();
-        let bandwidth_requests = chunks.block_bandwidth_requests();
-
-        ApplyChunkBlockContext::from_header(
-            block_header,
-            prev_block_header,
-            gas_price,
-            congestion_info,
-            bandwidth_requests,
-        )
-    }
-
     pub fn get_apply_chunk_block_context(
         block: &Block,
         prev_block_header: &BlockHeader,
-        is_new_chunk: bool,
     ) -> ApplyChunkBlockContext {
-        Self::get_apply_chunk_block_context_from_block_header(
+        ApplyChunkBlockContext::from_header(
             block.header(),
-            &block.chunks(),
             prev_block_header,
-            is_new_chunk,
+            prev_block_header.next_gas_price(),
+            block.block_congestion_info(),
+            block.block_bandwidth_requests(),
         )
     }
 
@@ -3252,9 +3257,6 @@ impl Chain {
         &self,
         block_header: &BlockHeader,
     ) -> Result<bool, Error> {
-        if cfg!(feature = "shadow_chunk_validation") {
-            return Ok(true);
-        }
         let epoch_id = block_header.epoch_id();
         // Use epoch manager because block is not in DB yet.
         let next_epoch_id =
@@ -3335,22 +3337,15 @@ impl Chain {
         let mut maybe_jobs = vec![];
         let chunk_headers = &block.chunks();
         let mut update_shard_args = vec![];
-
-        for (shard_index, chunk_header) in chunk_headers.iter().enumerate() {
+        let block_context = Self::get_apply_chunk_block_context(block, prev_block.header());
+        for shard_index in 0..chunk_headers.len() {
             let shard_id = shard_layout.get_shard_id(shard_index)?;
-            let block_context = Self::get_apply_chunk_block_context_from_block_header(
-                block.header(),
-                &chunk_headers,
-                prev_block.header(),
-                chunk_header.is_new_chunk(),
-            );
-
             let cached_shard_update_key = Self::get_cached_shard_update_key(
                 &block_context.to_key_source(),
                 chunk_headers,
                 shard_id,
             );
-            update_shard_args.push((block_context, cached_shard_update_key));
+            update_shard_args.push((block_context.clone(), cached_shard_update_key));
         }
 
         let cached_shard_update_keys = update_shard_args

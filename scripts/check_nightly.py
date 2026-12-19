@@ -8,8 +8,8 @@ Returns with success if that's the case; with failure otherwise.
 An expensive test is one which beings with the `ultra_slow_test_` prefix:
 
     #[test]
-    fn ultra_slow_test_gc_random_large() {
-        test_gc_random_common(25);
+    fn ultra_slow_test_full_estimator() {
+        /* ... */
     }
 
 Expensive tests are not executed when running `cargo test` nor are they run in
@@ -28,7 +28,7 @@ import nayduck
 IGNORED_SUBDIRS = ("target", "target_expensive", "sandbox")
 
 EXPENSIVE_DIRECTIVES = ["fn ultra_slow_test_", "async fn ultra_slow_test_"]
-TEST_DIRECTIVES = ["#[test]", "#[tokio::test]"]
+TEST_DIRECTIVES = ["#[test]", "#[tokio::test]", "#[spice_only_test]"]
 
 
 def expensive_tests_in_file(path: pathlib.Path) -> typing.Iterable[str]:
@@ -36,7 +36,7 @@ def expensive_tests_in_file(path: pathlib.Path) -> typing.Iterable[str]:
     Args:
         path: Path to the Rust source file.
     Yields:
-        Names of functions defining expensive tests (e.g. `ultra_slow_test_gc_random_large`
+        Names of functions defining expensive tests (e.g. `ultra_slow_test_full_estimator`
         in example above).
     """
     with open(path) as rd:

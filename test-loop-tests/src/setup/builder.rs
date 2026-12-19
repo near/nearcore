@@ -14,6 +14,7 @@ use near_chain_configs::test_genesis::{
 };
 use near_chain_configs::test_utils::TestClientConfigParams;
 use near_chain_configs::{ClientConfig, DumpConfig, Genesis, SyncConfig, TrackedShardsConfig};
+use near_epoch_manager::EarlyKickoutThresholds;
 use near_jsonrpc::RpcConfig;
 use near_jsonrpc::client::{JsonRpcClient, RpcTransport};
 use near_jsonrpc::sharded_rpc::ShardedRpcNode;
@@ -71,6 +72,7 @@ pub(crate) struct TestLoopBuilder {
     /// Upgrade schedule which determines when the clients start voting for new protocol versions.
     /// If not explicitly set, the chain_id from genesis determines the schedule.
     upgrade_schedule: Option<ProtocolUpgradeVotingSchedule>,
+    early_kickout_thresholds: EarlyKickoutThresholds,
     /// Accounts whose clients should be configured in an RPC pool.
     rpc_pool: Option<Vec<AccountId>>,
     /// Archive-wide config for cloud archival clients. Defaults to
@@ -108,6 +110,7 @@ impl TestLoopBuilder {
             enable_rpc: false,
             rpc_config: RpcConfig::default(),
             upgrade_schedule: None,
+            early_kickout_thresholds: EarlyKickoutThresholds::default(),
             rpc_pool: None,
             bucket_config: BucketConfig::canonical(),
             rpc_pool_fault_handles: HashMap::new(),
@@ -452,6 +455,11 @@ impl TestLoopBuilder {
         self
     }
 
+    pub fn early_kickout_thresholds(mut self, thresholds: EarlyKickoutThresholds) -> Self {
+        self.early_kickout_thresholds = thresholds;
+        self
+    }
+
     // -- Build --
 
     /// Build the test loop environment. Automatically calls `warmup()` unless
@@ -590,6 +598,7 @@ impl TestLoopBuilder {
             runtime_config_store: self.runtime_config_store,
             network_shared_state: TestLoopNetworkSharedState::new(unreachable_actor_sender),
             upgrade_schedule,
+            early_kickout_thresholds: self.early_kickout_thresholds,
             chunks_storage: Default::default(),
             drop_conditions: Default::default(),
             load_memtries_for_tracked_shards: self.load_memtries_for_tracked_shards,

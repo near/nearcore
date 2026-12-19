@@ -156,7 +156,7 @@ pub trait ChainStoreAccess {
         hash: &CryptoHash,
     ) -> Result<Arc<LightClientBlockView>, Error>;
     /// Returns a number of references for Block with `block_hash`
-    fn get_block_refcount(&self, block_hash: &CryptoHash) -> Result<u64, Error>;
+    fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64;
     /// Returns resulting receipt for given block.
     fn get_outgoing_receipts(
         &self,
@@ -210,31 +210,6 @@ pub trait ChainStoreAccess {
             Ok(self.get_genesis_height())
         } else {
             Ok(self.get_block_header(hash)?.height())
-        }
-    }
-
-    /// Get epoch id of the last block with existing chunk for the given shard id.
-    fn get_epoch_id_of_last_block_with_chunk(
-        &self,
-        epoch_manager: &dyn EpochManagerAdapter,
-        hash: &CryptoHash,
-        shard_id: ShardId,
-    ) -> Result<EpochId, Error> {
-        let mut candidate_hash = *hash;
-        let block_header = self.get_block_header(&candidate_hash)?;
-        let shard_layout = epoch_manager.get_shard_layout(block_header.epoch_id())?;
-        let mut shard_id = shard_id;
-        let mut shard_index = shard_layout.get_shard_index(shard_id)?;
-        loop {
-            let block_header = self.get_block_header(&candidate_hash)?;
-            if *block_header.chunk_mask().get(shard_index).ok_or(Error::InvalidShardId(shard_id))? {
-                break Ok(*block_header.epoch_id());
-            }
-            candidate_hash = *block_header.prev_hash();
-            let shard_info =
-                epoch_manager.get_prev_shard_infos(&candidate_hash, vec![shard_id])?[0];
-            shard_id = shard_info.shard_id();
-            shard_index = shard_info.shard_index();
         }
     }
 
@@ -947,7 +922,7 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_epoch_light_client_block(self, hash)
     }
 
-    fn get_block_refcount(&self, block_hash: &CryptoHash) -> Result<u64, Error> {
+    fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64 {
         ChainStoreAdapter::get_block_refcount(self, block_hash)
     }
 
@@ -1278,18 +1253,11 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
-    fn get_block_refcount(&self, block_hash: &CryptoHash) -> Result<u64, Error> {
+    fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64 {
         if let Some(refcount) = self.chain_store_cache_update.block_refcounts.get(block_hash) {
-            Ok(*refcount)
+            *refcount
         } else {
-            let refcount = match self.chain_store.get_block_refcount(block_hash) {
-                Ok(refcount) => refcount,
-                Err(e) => match e {
-                    Error::DBNotFoundErr(_) => 0,
-                    _ => return Err(e),
-                },
-            };
-            Ok(refcount)
+            self.chain_store.get_block_refcount(block_hash)
         }
     }
 
@@ -1708,20 +1676,13 @@ impl<'a> ChainStoreUpdate<'a> {
         self.chunk_apply_stats.insert((block_hash, shard_id), ChunkApplyStats::V1(stats));
     }
 
-    pub fn inc_block_refcount(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
-        let refcount = match self.get_block_refcount(block_hash) {
-            Ok(refcount) => refcount,
-            Err(e) => match e {
-                Error::DBNotFoundErr(_) => 0,
-                _ => return Err(e),
-            },
-        };
+    pub fn inc_block_refcount(&mut self, block_hash: &CryptoHash) {
+        let refcount = self.get_block_refcount(block_hash);
         self.chain_store_cache_update.block_refcounts.insert(*block_hash, refcount + 1);
-        Ok(())
     }
 
     pub fn dec_block_refcount(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
-        let refcount = self.get_block_refcount(block_hash)?;
+        let refcount = self.get_block_refcount(block_hash);
         if refcount > 0 {
             self.chain_store_cache_update.block_refcounts.insert(*block_hash, refcount - 1);
             Ok(())

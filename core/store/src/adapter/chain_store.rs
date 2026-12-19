@@ -11,7 +11,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::merkle::PartialMerkleTree;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptToTxInfo};
 use near_primitives::shard_layout::ShardUId;
-use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardProof};
+use near_primitives::sharding::{ReceiptProof, ShardChunk};
 use near_primitives::state_sync::{ShardStateSyncResponseHeader, StateHeaderKey};
 use near_primitives::transaction::{ExecutionOutcomeWithProof, TransactionEnvelope};
 use near_primitives::types::{BlockHeight, EpochId, NumBlocks, ShardId, SpiceChunkId};
@@ -133,6 +133,19 @@ impl ChainStoreAdapter {
         )
     }
 
+    /// The block that garbage collection counts the epochs to keep back from: the head or, for
+    /// spice, the final execution head while it is behind the head. The blocks after it, which this
+    /// node may not have applied yet, need the same epochs behind them as the head does without
+    /// spice, e.g. for the base blocks of their transactions.
+    pub fn gc_head(&self) -> Result<Arc<Tip>, Error> {
+        let head = self.head()?;
+        match self.spice_final_execution_head() {
+            Ok(execution_head) if execution_head.height < head.height => Ok(execution_head),
+            Ok(_) | Err(Error::DBNotFoundErr(_)) => Ok(head),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Largest approval target height sent by us
     pub fn largest_target_height(&self) -> BlockHeight {
         self.store.get_ser(DBCol::BlockMisc, LARGEST_TARGET_HEIGHT_KEY).unwrap_or(0)
@@ -152,12 +165,9 @@ impl ChainStoreAdapter {
         )
     }
 
-    /// Returns a number of references for Block with `block_hash`
-    pub fn get_block_refcount(&self, block_hash: &CryptoHash) -> Result<u64, Error> {
-        option_to_not_found(
-            self.store.get_ser(DBCol::BlockRefCount, block_hash.as_ref()),
-            format_args!("BLOCK REFCOUNT: {}", block_hash),
-        )
+    /// Returns a number of references for Block with `block_hash`, 0 if it has no row.
+    pub fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64 {
+        self.store.get_ser(DBCol::BlockRefCount, block_hash.as_ref()).unwrap_or(0)
     }
 
     /// Does this full block exist?
@@ -764,12 +774,6 @@ impl<'a> ChainStoreUpdateAdapter<'a> {
             self.store_update.set_ser(DBCol::BlockMisc, SPICE_EXECUTION_HEAD_KEY, tip);
         }
         Ok(())
-    }
-
-    pub fn set_receipt_proof(&mut self, block_hash: &CryptoHash, receipt_proof: &ReceiptProof) {
-        let ShardProof { from_shard_id, to_shard_id, .. } = receipt_proof.1;
-        let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
-        self.store_update.set_ser(DBCol::receipt_proofs(), &key, receipt_proof);
     }
 
     /// For spice, records a chunk's certifying block; written once, at finality.

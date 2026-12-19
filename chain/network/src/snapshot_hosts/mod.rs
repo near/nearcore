@@ -133,6 +133,11 @@ impl PartPeerSelector {
         self.peers.extend(peers);
     }
 
+    /// Removes the hosts which are not in `available_hosts`.
+    fn retain_peers(&mut self, available_hosts: &HashSet<PeerId>) {
+        self.peers.retain(|host| available_hosts.contains(&host.peer_id));
+    }
+
     fn len(&self) -> usize {
         self.peers.len()
     }
@@ -363,6 +368,8 @@ impl Inner {
 
         // Insert more hosts into the selector if needed
         let available_hosts = self.hosts_for_shard.get(&shard_id)?;
+        // A host leaves the selector once it is removed from the cache.
+        selector.retain_peers(available_hosts);
         if selector.tried_everybody() && selector.len() < available_hosts.len() {
             let mut new_peers = BinaryHeap::new();
             let already_included = selector.peer_set();
@@ -440,21 +447,17 @@ impl SnapshotHostsCache {
         }
         let new_data = {
             let inner = self.0.lock();
-            // Older nodes can't parse a message containing an info without the legacy
-            // signature, so such infos are dropped instead of relayed to them. The next
-            // release will accept and relay them while still sending the legacy signature,
-            // and the release after that will stop sending it. They are dropped without an
-            // error so that nodes on this release don't ban peers on the next release.
-            // TODO(network-overhaul): Accept them in the next release.
+            // A host is requested at the address in its info. An info without the address
+            // was published by an older host or relayed by an older node, and is dropped.
+            // Peers on the previous release relay such infos, so it is dropped without an
+            // error.
             //
             // Once the free slots are spoken for, infos that would need one are dropped before
             // their signatures are checked: they could not be stored anyway, and this makes a
             // replayed message cost nothing to process again.
             let mut free_slots = inner.free_slots();
             data.into_iter()
-                .filter(|d| {
-                    !d.shards().is_empty() && d.legacy_signature().is_some() && inner.is_new(d)
-                })
+                .filter(|d| !d.shards().is_empty() && d.addr().is_some() && inner.is_new(d))
                 .filter(|d| {
                     // Renewals and validators don't need a free slot.
                     if validators.contains(d.peer_id())

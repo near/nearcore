@@ -1,8 +1,7 @@
 use super::*;
 use std::slice;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn the_needed_items_are_the_proofs_from_shards_not_applied_that_are_pushed_to_this_node() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 1);
     let block = &blocks[0];
@@ -19,8 +18,7 @@ fn the_needed_items_are_the_proofs_from_shards_not_applied_that_are_pushed_to_th
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn track_block_tracks_exactly_the_needed_items_once() {
     let (chain, blocks) = chain_with_blocks(5);
     let block = &blocks[4];
@@ -37,12 +35,24 @@ fn track_block_tracks_exactly_the_needed_items_once() {
     assert!(!manager.is_tracking(&receipt_id(block, 0, 0)));
     // The second call did not duplicate the height index entry.
     let proofs =
-        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, DataId::ReceiptProof(_)));
+        manager.manager.items.ids_in(..).filter(|(_, id)| matches!(id, CodedId::ReceiptProof(_)));
     assert_eq!(proofs.count(), 1);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
+fn a_block_listing_an_id_twice_tracks_it_once() {
+    let (chain, blocks) = chain_with_blocks(5);
+    let block = &blocks[4];
+    let mut manager = TestManager::new(&chain);
+    let id = receipt_id(block, 0, 1);
+
+    manager.manager.track_pushed(block.header(), vec![id.clone(), id]).unwrap();
+
+    assert!(manager.is_tracking(&receipt_id(block, 0, 1)));
+    assert_eq!(manager.manager.items.ids_in(..).count(), 1);
+}
+
+#[spice_only_test]
 fn track_block_skips_items_already_on_disk() {
     let (chain, blocks) = chain_with_blocks(1);
     let block = &blocks[0];
@@ -52,11 +62,12 @@ fn track_block_skips_items_already_on_disk() {
     manager.track_block(&block);
 
     assert!(!manager.is_tracking(&receipt_id(block, 0, 1)));
-    assert!(!manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, DataId::ReceiptProof(_))));
+    assert!(
+        !manager.manager.items.ids_in(..).any(|(_, id)| matches!(id, CodedId::ReceiptProof(_)))
+    );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn blocks_below_the_final_execution_head_are_not_tracked() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -74,8 +85,7 @@ fn blocks_below_the_final_execution_head_are_not_tracked() {
 
 /// After state sync the final execution head is the sync block, and the block after it is not
 /// applied yet.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn the_items_of_the_final_execution_head_block_are_tracked() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -86,8 +96,7 @@ fn the_items_of_the_final_execution_head_block_are_tracked() {
     assert!(manager.is_tracking(&receipt_id(&blocks[1], 0, 1)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_processed_block_tracks_its_items() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -97,8 +106,7 @@ fn a_processed_block_tracks_its_items() {
     assert!(manager.is_tracking(&receipt_id(&blocks[0], 0, 1)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_processed_block_expires_the_items_below_the_final_execution_head() {
     let (chain, all_blocks) = chain_with_blocks(4);
     // Heights 2, 3, 4.
@@ -123,8 +131,7 @@ fn a_processed_block_expires_the_items_below_the_final_execution_head() {
     assert_eq!(manager.tracked_proof_heights(), vec![blocks[2].header().height()]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_fork_item_expires_by_height_with_the_final_execution_head() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let fork_at_3 = process_block_at(&mut chain, &blocks[1], 3);
@@ -154,8 +161,7 @@ fn a_fork_item_expires_by_height_with_the_final_execution_head() {
 
 /// The fork at height 3 is certified by its own child, so it takes the only window slot
 /// until consensus finality passes it, however far execution lags.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_fork_item_at_or_below_the_final_head_is_dropped_and_frees_its_window_slot() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let fork_at_3 = process_block_at(&mut chain, &blocks[1], 3);
@@ -191,8 +197,7 @@ fn a_fork_item_at_or_below_the_final_head_is_dropped_and_frees_its_window_slot()
     manager.assert_forgotten(&fork_id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_fork_block_at_or_below_the_final_head_is_not_tracked() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let fork_at_3 = process_block_at(&mut chain, &blocks[1], 3);
@@ -212,8 +217,20 @@ fn a_fork_block_at_or_below_the_final_head_is_not_tracked() {
     assert!(!manager.is_tracking(&receipt_id(&fork_at_3, 0, 1)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
+fn a_needed_receipt_proof_from_a_block_whose_header_is_not_stored_is_not_tracked() {
+    let (chain, _blocks) = chain_with_blocks(2);
+    let mut manager = TestManager::new(&chain);
+    let source = SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) };
+
+    let requests = manager.need(1, slice::from_ref(&source));
+
+    assert!(requests.is_empty());
+    let id = CodedId::receipt_proof(source.block_hash, source.shard_id, ShardId::new(1));
+    assert!(!manager.is_tracking(&id));
+}
+
+#[spice_only_test]
 fn a_certified_chunk_makes_its_own_items_pullable_and_not_a_fork_sibling_at_the_same_height() {
     let (mut chain, blocks) = chain_with_blocks(2);
     let canonical_at_4 = process_block_at(&mut chain, &blocks[1], 4);
@@ -234,8 +251,7 @@ fn a_certified_chunk_makes_its_own_items_pullable_and_not_a_fork_sibling_at_the_
     assert!(!manager.is_pullable(&fork_id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_item_is_pulled_from_the_processed_block_that_certifies_its_chunk_and_not_before() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -250,8 +266,7 @@ fn an_item_is_pulled_from_the_processed_block_that_certifies_its_chunk_and_not_b
     assert_eq!(requests, own_ordinal_pulls());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_certified_chunk_of_a_block_without_a_stored_header_is_skipped() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -265,8 +280,7 @@ fn a_certified_chunk_of_a_block_without_a_stored_header_is_skipped() {
     assert_eq!(requests, own_ordinal_pulls());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pushed_proof_tracked_before_this_nodes_account_changes_is_pulled_once_certified() {
     let (mut chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
@@ -280,8 +294,7 @@ fn a_pushed_proof_tracked_before_this_nodes_account_changes_is_pulled_once_certi
     assert_eq!(requests, own_ordinal_pulls());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn expiry_drops_the_expired_items_from_every_index() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -299,8 +312,7 @@ fn expiry_drops_the_expired_items_from_every_index() {
     assert!(manager.manager.delivered_items.contains_key(&live));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn pushed_item_is_not_pulled_before_source_chunk_is_certified() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -335,8 +347,7 @@ fn pushed_item_is_not_pulled_before_source_chunk_is_certified() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_done_item_is_not_pulled() {
     let (chain, blocks) = chain_with_blocks(4);
     let block = &blocks[1];
@@ -354,8 +365,7 @@ fn a_done_item_is_not_pulled() {
 }
 
 /// One item is done before the final head reaches it, the other only after.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_done_item_is_dropped_once_the_final_head_reaches_it() {
     let (chain, blocks) = chain_with_blocks(6);
     let mut manager = TestManager::new(&chain);
@@ -378,8 +388,67 @@ fn a_done_item_is_dropped_once_the_final_head_reaches_it() {
     manager.assert_forgotten(&ids[0]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+/// One proof is done after the final head passed its height, the other before the head reaches it.
+#[spice_only_test]
+fn a_done_pull_only_proof_is_dropped_once_the_final_head_reaches_it() {
+    let (chain, blocks) = chain_with_blocks(6);
+    let mut manager = TestManager::pull_only(&chain, 1);
+    let sources = [manager.certified_chunk(&blocks[0], 0), manager.certified_chunk(&blocks[1], 0)];
+    let ids = [receipt_id(&blocks[0], 0, 1), receipt_id(&blocks[1], 0, 1)];
+    manager.need(1, &sources);
+    manager.set_final_head(&blocks[0]);
+    manager.on_block_processed(&blocks[2]);
+
+    let data = receipt_data(0, 1);
+    manager.deliver(&producers()[0], &ids[0], &data);
+    save_proof(&chain, &blocks[0], &data);
+    manager.deliver(&producers()[0], &ids[1], &data);
+    save_proof(&chain, &blocks[1], &data);
+    manager.on_block_processed(&blocks[3]);
+    assert!(manager.is_done(&ids[0]));
+    assert!(manager.is_done(&ids[1]));
+
+    manager.set_final_head(&blocks[1]);
+    manager.on_block_processed(&blocks[4]);
+    manager.assert_forgotten(&ids[0]);
+    manager.assert_forgotten(&ids[1]);
+}
+
+#[spice_only_test]
+fn a_done_pull_only_proof_released_before_the_final_head_reaches_it_is_forgotten() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::pull_only(&chain, 1);
+    let source = manager.certified_chunk(&blocks[0], 0);
+    let id = receipt_id(&blocks[0], 0, 1);
+    manager.need(1, &[source]);
+    manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
+    save_proof(&chain, &blocks[0], &receipt_data(0, 1));
+    manager.on_block_processed(&blocks[1]);
+    assert!(manager.is_done(&id));
+
+    manager.change_needs(1, NeedChange::NoLongerNeeded);
+    manager.assert_forgotten(&id);
+    manager.set_final_head(&blocks[1]);
+    manager.on_block_processed(&blocks[2]);
+    manager.assert_forgotten(&id);
+}
+
+#[spice_only_test]
+fn a_done_pushed_proof_expired_by_the_final_execution_head_is_forgotten() {
+    let (chain, blocks) = chain_with_blocks(3);
+    let mut manager = TestManager::new(&chain);
+    let id = manager.track_needed_proof(&blocks[0]);
+    manager.deliver(&producers()[0], &id, &receipt_data(0, 1));
+    save_proof(&chain, &blocks[0], &receipt_data(0, 1));
+    manager.on_block_processed(&blocks[1]);
+    assert!(manager.is_done(&id));
+
+    manager.set_final_execution_head(&blocks[1]);
+    manager.on_block_processed(&blocks[2]);
+    manager.assert_forgotten(&id);
+}
+
+#[spice_only_test]
 fn a_late_part_for_a_done_item_is_already_settled() {
     let (chain, blocks) = chain_with_blocks(3);
     let block = &blocks[2];
@@ -407,8 +476,7 @@ fn a_late_part_for_a_done_item_is_already_settled() {
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn each_item_is_pulled_from_the_chunk_producers_of_its_source_shard() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 2);
     let block = &blocks[0];
@@ -434,15 +502,14 @@ fn each_item_is_pulled_from_the_chunk_producers_of_its_source_shard() {
     assert_eq!(requests, expected);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_item_stops_being_pulled_only_after_its_delivery_is_in_the_store() {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
     for block in &blocks[..3] {
         manager.track_block(&block);
     }
-    let ids: Vec<DataId> = blocks[..3].iter().map(|block| receipt_id(block, 0, 1)).collect();
+    let ids: Vec<CodedId> = blocks[..3].iter().map(|block| receipt_id(block, 0, 1)).collect();
     manager.certify_up_to(3);
 
     // The proof is on disk but nothing delivered it: the store is not consulted, so the
@@ -464,8 +531,7 @@ fn an_item_stops_being_pulled_only_after_its_delivery_is_in_the_store() {
     assert!(manager.is_pullable(&ids[2]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -510,8 +576,7 @@ fn a_rejected_fake_delivery_leaves_the_honest_commitment_pulled_until_it_decodes
     assert!(!manager.is_pullable(&id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_rejected_fake_delivery_leaves_the_unbound_producers_asked_after_the_request_timeout() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -532,8 +597,7 @@ fn a_rejected_fake_delivery_leaves_the_unbound_producers_asked_after_the_request
     assert_eq!(wants_for(manager.on_block_processed(&blocks[1]), &id), unbound);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pull_asks_each_producer_for_the_part_its_push_carries() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -549,8 +613,7 @@ fn a_pull_asks_each_producer_for_the_part_its_push_carries() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_unreadable_processed_block_still_pulls_the_pullable_items_and_stops_pulling_the_done_ones() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -571,8 +634,7 @@ fn an_unreadable_processed_block_still_pulls_the_pullable_items_and_stops_pullin
     assert!(!manager.is_pullable(&done));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_release_never_removes_a_pushed_item() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -587,8 +649,7 @@ fn a_release_never_removes_a_pushed_item() {
     manager.assert_forgotten(&id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_needed_pull_only_item_is_pulled_at_once_and_lives_past_the_final_execution_head_until_released()
  {
     let (chain, blocks) = chain_with_blocks(3);
@@ -611,8 +672,7 @@ fn a_needed_pull_only_item_is_pulled_at_once_and_lives_past_the_final_execution_
     manager.assert_forgotten(&id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_release_removes_only_the_pull_only_items_into_its_shard() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 2);
     let mut manager = TestManager::pull_only(&chain, 2);
@@ -632,8 +692,7 @@ fn a_release_removes_only_the_pull_only_items_into_its_shard() {
     assert!(manager.is_tracking(&receipt_id(&blocks[1], 2, 0)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pull_only_item_released_entirely_is_tracked_again_when_needed_again() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::pull_only(&chain, 1);
@@ -647,8 +706,7 @@ fn a_pull_only_item_released_entirely_is_tracked_again_when_needed_again() {
     assert_eq!(wants_for(manager.need(1, &[source]), &id), own_ordinal_pulls());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_undelivered_pull_only_item_stays_past_the_final_head_until_released() {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::pull_only(&chain, 1);
@@ -665,8 +723,7 @@ fn an_undelivered_pull_only_item_stays_past_the_final_head_until_released() {
     manager.assert_forgotten(&id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_need_for_a_tracked_item_leaves_it_to_the_block_that_certifies_its_chunk() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -682,8 +739,7 @@ fn a_need_for_a_tracked_item_leaves_it_to_the_block_that_certifies_its_chunk() {
 
 /// After state sync the final execution head is the sync block, which the manager was never handed,
 /// and the chunk executor misses its proofs.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_needed_item_pushed_to_this_node_expires_at_the_final_execution_head_and_not_at_a_release() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -702,8 +758,7 @@ fn a_needed_item_pushed_to_this_node_expires_at_the_final_execution_head_and_not
     manager.assert_forgotten(&id);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_need_for_an_item_pushed_to_this_node_below_the_final_execution_head_is_ignored() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -715,8 +770,7 @@ fn a_need_for_an_item_pushed_to_this_node_below_the_final_execution_head_is_igno
     assert!(!manager.is_tracking(&receipt_id(&blocks[0], 0, 1)));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_need_for_a_pull_only_item_below_the_final_execution_head_is_tracked_and_pulled() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::pull_only(&chain, 1);
@@ -729,8 +783,7 @@ fn a_need_for_a_pull_only_item_below_the_final_execution_head_is_tracked_and_pul
     assert!(manager.is_tracking(&id));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_need_for_a_stored_proof_is_ignored() {
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::pull_only(&chain, 1);

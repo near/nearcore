@@ -760,8 +760,8 @@ pub enum Cost {
     /// Invocation cost with 50k active data segments.
     /// Exposes unbounded per-call data-segment initialization not covered by gas.
     AdversarialLoadManyDataSegments,
-    /// Invocation cost with 10k active element segments.
-    /// Exposes unbounded per-call table-initialization work not covered by gas.
+    /// Invocation cost with up to 10k active element segments, subject to protocol limits.
+    /// Exposes per-call table-initialization work not covered by gas.
     AdversarialLoadManyElementSegments,
     /// Wasm instruction cost for float ops, including NaN Canonicalization cost.
     OpFloat,

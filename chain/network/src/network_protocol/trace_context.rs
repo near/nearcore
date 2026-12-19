@@ -1,4 +1,5 @@
 use borsh::{BorshDeserialize, BorshSerialize};
+use near_schema_checker_lib::ProtocolSchema;
 use opentelemetry::Context;
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 
@@ -7,7 +8,7 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, Tra
 const TRACE_FLAG_DEFERRED: TraceFlags = TraceFlags::new(0x02);
 
 /// Inter-process tracing information attached to a borsh-encoded message header.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, ProtocolSchema)]
 pub(crate) struct TraceContext {
     /// 16 bytes representing `TraceId`: https://docs.rs/opentelemetry/latest/opentelemetry/trace/struct.TraceId.html
     pub trace_id: [u8; 16],
@@ -18,7 +19,9 @@ pub(crate) struct TraceContext {
 
 /// Sampling decision propagated with the trace context.
 /// Discriminants match `proto::trace_context::SamplingPriority`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, Default, PartialEq, Eq, ProtocolSchema,
+)]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub(crate) enum SamplingPriority {

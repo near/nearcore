@@ -1,9 +1,10 @@
 use crate::bandwidth_scheduler::BandwidthRequests;
 use crate::congestion_info::CongestionInfo;
 use crate::reed_solomon::reed_solomon_encode;
+use crate::sharding::shard_chunk_header_inner::ShardChunkHeaderInnerV4;
 use crate::sharding::{
-    EncodedShardChunkBody, ShardChunk, ShardChunkHeaderV1, ShardChunkV1, ShardChunkWithEncoding,
-    TransactionReceipt,
+    EncodedShardChunkBody, ShardChunk, ShardChunkHeader, ShardChunkHeaderInner, ShardChunkHeaderV1,
+    ShardChunkHeaderV3, ShardChunkV1, ShardChunkWithEncoding, TransactionReceipt,
 };
 use crate::types::StateRoot;
 use crate::validator_signer::EmptyValidatorSigner;
@@ -88,6 +89,50 @@ fn genesis_chunk(
     );
     let encoded_chunk = chunk.into_parts().1;
     encoded_chunk.decode_chunk().expect("Failed to decode genesis chunk")
+}
+
+pub fn pinet_genesis_chunks(
+    state_roots: Vec<StateRoot>,
+    congestion_infos: Vec<CongestionInfo>,
+    shard_ids: &[ShardId],
+    initial_gas_limit: Gas,
+    genesis_height: BlockHeight,
+) -> Vec<ShardChunk> {
+    assert_eq!(state_roots.len(), shard_ids.len());
+    assert_eq!(congestion_infos.len(), shard_ids.len());
+
+    let rs = ShardChunkReedSolomon::new(1, 2).unwrap();
+    let (parts, encoded_length) = reed_solomon_encode(&rs, &TransactionReceipt(vec![], vec![]));
+    let (encoded_merkle_root, _) = EncodedShardChunkBody { parts }.get_merkle_hash_and_paths();
+
+    let mut chunks = vec![];
+    for ((&shard_id, state_root), congestion_info) in
+        shard_ids.iter().zip(state_roots).zip(congestion_infos)
+    {
+        let inner = ShardChunkHeaderInner::V4(ShardChunkHeaderInnerV4 {
+            prev_block_hash: CryptoHash::default(),
+            prev_state_root: state_root,
+            prev_outcome_root: CryptoHash::default(),
+            encoded_merkle_root,
+            encoded_length: encoded_length as u64,
+            height_created: genesis_height,
+            shard_id,
+            prev_gas_used: Gas::ZERO,
+            gas_limit: initial_gas_limit,
+            prev_balance_burnt: Balance::ZERO,
+            prev_outgoing_receipts_root: CryptoHash::default(),
+            tx_root: CryptoHash::default(),
+            prev_validator_proposals: vec![],
+            congestion_info,
+            bandwidth_requests: BandwidthRequests::empty(),
+        });
+        let header = ShardChunkHeaderV3::from_inner(inner, &EmptyValidatorSigner::default().into());
+        let mut chunk = ShardChunk::new(ShardChunkHeader::V3(header), vec![], vec![]);
+        chunk.set_height_included(genesis_height);
+        chunks.push(chunk);
+    }
+
+    chunks
 }
 
 pub fn prod_genesis_chunks(

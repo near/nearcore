@@ -1,7 +1,6 @@
 use super::*;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pullable_item_asks_one_backer_per_live_tracker_for_its_gaps_and_every_unbound_producer_for_its_own_ordinal()
  {
     let (chain, blocks) = chain_with_blocks(2);
@@ -40,8 +39,7 @@ fn a_pullable_item_asks_one_backer_per_live_tracker_for_its_gaps_and_every_unbou
     assert_eq!(manager.pulling_from(&id), producers.iter().cloned().collect());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn settled_commitment_producers_are_not_pulled_from() {
     let (chain, blocks) = chain_with_blocks(2);
     let mut manager = TestManager::new(&chain);
@@ -93,8 +91,7 @@ fn settled_commitment_producers_are_not_pulled_from() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_outstanding_request_is_re_sent_once_request_timeout_has_elapsed() {
     let (chain, blocks) = chain_with_blocks(4);
     let request_timeout = PullConfig::default().request_timeout;
@@ -154,8 +151,7 @@ fn an_outstanding_request_is_re_sent_once_request_timeout_has_elapsed() {
     assert_eq!(third, expected(&second_backer));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_answer_clears_its_senders_requests_binds_it_and_lands_in_the_right_tracker() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -224,8 +220,7 @@ fn an_answer_clears_its_senders_requests_binds_it_and_lands_in_the_right_tracker
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_unverifiable_answer_leaves_the_request_outstanding() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::new(&chain);
@@ -269,8 +264,7 @@ fn an_unverifiable_answer_leaves_the_request_outstanding() {
     assert_eq!(manager.on_block_processed(&blocks[2]), vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pool_is_requested_from_member_by_member_however_often_another_commitment_of_the_item_requests()
 {
     let (chain, blocks) = chain_with_blocks(3);
@@ -311,8 +305,7 @@ fn a_pool_is_requested_from_member_by_member_however_often_another_commitment_of
     assert_matches!((asked(&round_1).as_slice(), asked(&round_2).as_slice()), ([a], [b]) if a != b);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_pool_requested_at_once_for_own_ordinals_is_then_requested_from_member_by_member() {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
@@ -348,8 +341,7 @@ fn a_pool_requested_at_once_for_own_ordinals_is_then_requested_from_member_by_me
     assert_matches!((asked(&round_1).as_slice(), asked(&round_2).as_slice()), ([a], [b]) if a != b);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_source_unanswered_on_a_pool_of_one_is_asked_again_never_excluded() {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
@@ -380,8 +372,7 @@ fn a_source_unanswered_on_a_pool_of_one_is_asked_again_never_excluded() {
 
 /// Six heights, an item from each of two shards at each, nothing pushed: every producer gets a
 /// request for its own ordinal of its shard's items at the lowest pulled heights only.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn only_the_lowest_pullable_heights_are_pulled() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 7);
     let pulled_heights = 4;
@@ -400,7 +391,7 @@ fn only_the_lowest_pullable_heights_are_pulled() {
 
     assert_eq!(requests.len(), 2 * TOTAL_PARTS);
     for from_shard in [0, 1] {
-        let expected_ids: BTreeSet<DataId> =
+        let expected_ids: BTreeSet<CodedId> =
             blocks[..pulled_heights].iter().map(|block| receipt_id(block, from_shard, 2)).collect();
         for (ordinal, producer) in shard_producers(from_shard).iter().enumerate() {
             let wants = &requests[producer];
@@ -412,8 +403,7 @@ fn only_the_lowest_pullable_heights_are_pulled() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_height_holds_back_higher_heights_until_every_shards_item_at_it_is_finished() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 8);
     let pulled_heights = 4;
@@ -444,8 +434,7 @@ fn a_height_holds_back_higher_heights_until_every_shards_item_at_it_is_finished(
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_unfinished_height_keeps_the_next_one_waiting_and_is_requested_again_once_stale() {
     let (chain, blocks) = chain_with_blocks(5);
     let config = PullConfig {
@@ -468,8 +457,7 @@ fn an_unfinished_height_keeps_the_next_one_waiting_and_is_requested_again_once_s
     assert!(manager.pulling_from(&ids[1]).is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn removing_the_lowest_item_clears_its_requests_and_lets_the_next_height_be_pulled() {
     let (chain, blocks) = chain_with_blocks(4);
     let config = PullConfig {
@@ -490,8 +478,7 @@ fn removing_the_lowest_item_clears_its_requests_and_lets_the_next_height_be_pull
     assert!(manager.pulling_from(&ids[0]).is_empty());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn expiring_the_lowest_item_lets_the_next_height_be_pulled() {
     let (chain, blocks) = chain_with_blocks(4);
     let config = PullConfig {
@@ -513,8 +500,7 @@ fn expiring_the_lowest_item_lets_the_next_height_be_pulled() {
 
 /// Five items at consecutive heights, nothing pushed, four later blocks processed at one
 /// instant: the first trigger pulls the lowest heights and the rest send nothing.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_burst_of_processed_blocks_re_sends_nothing_while_requests_are_outstanding() {
     let (chain, blocks) = chain_with_blocks(9);
     let pulled_heights = 4;
@@ -553,7 +539,7 @@ fn a_burst_of_processed_blocks_re_sends_nothing_while_requests_are_outstanding()
 }
 
 /// Each producer pulled from for its own ordinal of every one of `ids`.
-fn own_ordinal_pulls_of(producers: &[AccountId], ids: &[DataId]) -> WantsByProducer {
+fn own_ordinal_pulls_of(producers: &[AccountId], ids: &[CodedId]) -> WantsByProducer {
     producers
         .iter()
         .enumerate()
@@ -566,8 +552,7 @@ fn own_ordinal_pulls_of(producers: &[AccountId], ids: &[DataId]) -> WantsByProdu
 
 /// The node applies shard 2 and is catching up shard 1. Shard 1's proofs at the four lowest heights
 /// are pulled only, the pushed proofs at the height above them are pulled all the same.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_catch_up_shards_backlog_does_not_delay_the_requests_for_pushed_items() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 6);
     let mut manager = TestManager::applying(&chain, 2);
@@ -587,8 +572,7 @@ fn a_catch_up_shards_backlog_does_not_delay_the_requests_for_pushed_items() {
 
 /// Shard 0 misses proofs at three heights, shard 1 at two heights above them: shard 1's are pulled
 /// at once, while shard 0's highest waits for its lower two.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn two_catch_up_shards_at_different_heights_are_pulled_together() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 5);
     let mut manager = TestManager::pull_only(&chain, 2);
@@ -601,7 +585,8 @@ fn two_catch_up_shards_at_different_heights_are_pulled_together() {
     // The clock stands still: shard 0's lowest requests are outstanding.
     let requests = by_producer(manager.need(1, &higher));
 
-    let higher_ids: Vec<DataId> = blocks[3..].iter().map(|block| receipt_id(block, 2, 1)).collect();
+    let higher_ids: Vec<CodedId> =
+        blocks[3..].iter().map(|block| receipt_id(block, 2, 1)).collect();
     assert_eq!(requests, own_ordinal_pulls_of(&shard_producers(2), &higher_ids));
     for block in &blocks[..2] {
         assert!(!manager.pulling_from(&receipt_id(block, 2, 0)).is_empty());
@@ -610,8 +595,7 @@ fn two_catch_up_shards_at_different_heights_are_pulled_together() {
 }
 
 /// Shard 0's producers are asked for a pushed and a pull-only proof at one trigger.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn the_requests_for_pushed_items_precede_and_never_share_a_request_with_pull_only_ones() {
     let (chain, blocks) = chain_with_shards_and_blocks(3, 2);
     let mut manager = TestManager::applying(&chain, 2);
@@ -636,8 +620,7 @@ fn the_requests_for_pushed_items_precede_and_never_share_a_request_with_pull_onl
     assert_eq!(requests.len() - first_pull_only, TOTAL_PARTS);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn an_answer_clears_its_senders_request_so_the_next_trigger_requests_from_it_again() {
     let (chain, blocks) = chain_with_blocks(4);
     let mut manager = TestManager::new(&chain);
@@ -667,8 +650,7 @@ fn an_answer_clears_its_senders_request_so_the_next_trigger_requests_from_it_aga
 
 /// The chunk executor misses one proof per height, as it applies the blocks of a catch-up shard one
 /// after another; no block is processed meanwhile.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn a_saved_pull_only_item_frees_its_window_slot_for_the_next_need() {
     let (chain, blocks) = chain_with_blocks(3);
     let mut manager = TestManager::pull_only(&chain, 1);

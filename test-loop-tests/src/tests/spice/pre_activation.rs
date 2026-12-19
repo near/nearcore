@@ -1,7 +1,6 @@
 //! A spice-enabled binary must be able to run a chain whose protocol version predates
 //! spice activation. In a spice build the spice actors are spawned unconditionally, so
 //! before spice is enabled, they must stay inert at runtime.
-#![cfg(feature = "test_features")] // required for the actors' drop tallies
 
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::env::TestLoopEnv;
@@ -14,8 +13,7 @@ use near_client::spice::chunk_validator_actor::SpiceChunkStateWitnessMessage;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
+    SpiceChunkContractAccessesMessage, SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use near_network::types::NetworkRequests;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt as _;
@@ -24,13 +22,12 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::data_request::SpiceDataRequest;
 use near_primitives::spice::partial_data::{
-    SpiceDataCommitment, SpiceDataIdentifier, testonly_create_spice_partial_data,
+    SpiceCodedDataIdentifier, SpiceDataCommitment, SpiceDataContent,
+    testonly_create_spice_partial_data,
 };
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::state::PartialState;
-use near_primitives::stateless_validation::contract_distribution::{
-    SpiceChunkContractAccesses, SpiceContractCodeRequest, SpiceContractCodeResponse,
-};
+use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
 use near_primitives::test_utils::{create_test_signer, pre_spice_protocol_version};
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{Balance, ChunkExecutionResult, SpiceChunkId};
@@ -102,9 +99,7 @@ fn is_spice_request(request: &NetworkRequests) -> bool {
         NetworkRequests::SpicePartialData { .. }
         | NetworkRequests::SpiceChunkEndorsement { .. }
         | NetworkRequests::SpiceDataRequest { .. }
-        | NetworkRequests::SpiceChunkContractAccesses { .. }
-        | NetworkRequests::SpiceContractCodeRequest { .. }
-        | NetworkRequests::SpiceContractCodeResponse { .. } => true,
+        | NetworkRequests::SpiceChunkContractAccesses { .. } => true,
         NetworkRequests::Block { .. }
         | NetworkRequests::OptimisticBlock { .. }
         | NetworkRequests::Approval { .. }
@@ -112,7 +107,6 @@ fn is_spice_request(request: &NetworkRequests) -> bool {
         | NetworkRequests::BlockHeadersRequest { .. }
         | NetworkRequests::StateRequestHeader { .. }
         | NetworkRequests::StateRequestPart { .. }
-        | NetworkRequests::StateRequestAck { .. }
         | NetworkRequests::BanPeer { .. }
         | NetworkRequests::SnapshotHostEvent { .. }
         | NetworkRequests::PartialEncodedChunkRequest { .. }
@@ -177,8 +171,7 @@ impl SpiceTrafficCounter {
 
 /// A pre-spice chain produces, validates, executes and garbage-collects normally under a
 /// spice build, and the spice actors neither write a spice column nor emit any traffic.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_runs_under_spice_build() {
     init_test_logger();
 
@@ -212,8 +205,7 @@ fn test_pre_spice_chain_runs_under_spice_build() {
 /// Restarting a node on a pre-spice chain must be inert too: the actors' `start_actor`
 /// recovery paths read the store head, and an ungated one would request missing spice
 /// data or try to execute the chain from scratch.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_pre_spice_chain_survives_node_restart() {
     init_test_logger();
 
@@ -251,8 +243,7 @@ fn test_pre_spice_chain_survives_node_restart() {
 ///
 /// The drop counts are read off each actor's own gate, so the assertions also pin down
 /// *which* actor gated each kind.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     init_test_logger();
 
@@ -271,16 +262,18 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
         RecvMessagePermit::none(),
     ));
 
-    let data_id = SpiceDataIdentifier::Witness { block_hash: *block.hash(), shard_id };
+    let data_id = SpiceCodedDataIdentifier::Witness { block_hash: *block.hash(), shard_id };
     node_data.spice_data_distributor_sender.send(SpiceIncomingPartialData {
         data: testonly_create_spice_partial_data(
-            data_id.clone(),
-            SpiceDataCommitment {
-                hash: CryptoHash::default(),
-                root: CryptoHash::default(),
-                encoded_length: 0,
+            SpiceDataContent::Coded {
+                id: data_id.clone(),
+                commitment: SpiceDataCommitment {
+                    hash: CryptoHash::default(),
+                    root: CryptoHash::default(),
+                    encoded_length: 0,
+                },
+                parts: vec![],
             },
-            vec![],
             Default::default(),
             requester,
         ),
@@ -289,25 +282,16 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
     node_data.spice_data_distributor_sender.send(SpiceDataRequestMessage {
         request: SpiceDataRequest::new(
             BTreeMap::from([(data_id, BTreeSet::from([0]))]),
+            BTreeSet::new(),
             &node_data.account_id,
             &signer,
         ),
         recv_permit: RecvMessagePermit::none(),
     });
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeRequestMessage(
-        SpiceContractCodeRequest::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
 
-    // The distributor forwards these two to the validator, which is where they are
-    // gated, so each is counted once at the end of a two-hop route the test does not
-    // have to replay by hand.
+    // Gated in the distributor before its signature is checked.
     node_data.spice_data_distributor_sender.send(SpiceChunkContractAccessesMessage(
         SpiceChunkContractAccesses::new(chunk_id.clone(), HashSet::new(), &signer),
-        RecvMessagePermit::none(),
-    ));
-    node_data.spice_data_distributor_sender.send(SpiceContractCodeResponseMessage(
-        SpiceContractCodeResponse::encode(chunk_id.clone(), &vec![]).unwrap(),
         RecvMessagePermit::none(),
     ));
 
@@ -348,11 +332,9 @@ fn test_spice_network_messages_are_dropped_on_pre_spice_chain() {
             SpiceMessageKind::ChunkEndorsement => (core_writer.spice_dropped_count(kind), 2),
             SpiceMessageKind::PartialData
             | SpiceMessageKind::DataRequest
-            | SpiceMessageKind::ContractCodeRequest => (distributor.spice_dropped_count(kind), 1),
-            // Gated at the validator, at the far end of the distributor's forwarding hop.
-            SpiceMessageKind::ContractAccesses
-            | SpiceMessageKind::ContractCodeResponse
-            | SpiceMessageKind::StateWitness => (validator.spice_dropped_count(kind), 1),
+            | SpiceMessageKind::ContractAccesses => (distributor.spice_dropped_count(kind), 1),
+            // Gated at the validator.
+            SpiceMessageKind::StateWitness => (validator.spice_dropped_count(kind), 1),
         };
         assert_eq!(dropped, expected, "unexpected drop count for {} messages", kind.as_str());
     }

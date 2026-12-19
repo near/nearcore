@@ -7,9 +7,6 @@ exclude = [
     # localhost is linked to refer to services supposed to be running on the host.
     "^http://localhost",
 
-    # jsonrpc internal links
-    "^file://.*/chain/jsonrpc/res/debug/",
-
     # used as placeholders for a template
     "^https://github.com/near/nearcore/pull/XXXX$",
     "^https://github.com/near/NEPs/blob/master/neps/nep-XXXX.md$",

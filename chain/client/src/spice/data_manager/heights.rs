@@ -1,5 +1,5 @@
-use super::DataId;
-use near_primitives::types::BlockHeight;
+use super::{AtHeight, CodedId};
+use near_primitives::types::{BlockHeight, SpiceChunkId};
 use std::ops::{Bound, Range};
 
 /// The lowest height whose pushed items of each kind may still be needed.
@@ -17,6 +17,8 @@ pub(super) struct ChainHeights {
     lowest_needed: Option<LowestNeededHeights>,
     /// Highest consensus final head.
     final_head: Option<BlockHeight>,
+    /// Highest processed block.
+    highest_processed: Option<BlockHeight>,
 }
 
 impl ChainHeights {
@@ -48,15 +50,31 @@ impl ChainHeights {
         Some(from)
     }
 
-    /// Whether `id` at `height` is below its kind's lowest needed height.
-    pub(super) fn expired(&self, id: &DataId, height: BlockHeight) -> bool {
+    /// Raises the highest processed height to `height`.
+    pub(super) fn update_highest_processed(&mut self, height: BlockHeight) {
+        self.highest_processed = Some(self.highest_processed.map_or(height, |h| h.max(height)));
+    }
+
+    /// The highest processed height; `None` until a block is processed.
+    pub(super) fn highest_processed(&self) -> Option<BlockHeight> {
+        self.highest_processed
+    }
+
+    /// Whether the pushed item `id` is below its kind's lowest needed height.
+    pub(super) fn expired(&self, id: &AtHeight<CodedId>) -> bool {
         self.lowest_needed.is_some_and(|lowest_needed| {
-            let lowest = match id {
-                DataId::ReceiptProof(_) => lowest_needed.receipt_proofs,
-                DataId::Witness(_) => lowest_needed.witnesses,
+            let lowest = match id.id() {
+                CodedId::ReceiptProof(_) => lowest_needed.receipt_proofs,
+                CodedId::Witness(_) => lowest_needed.witnesses,
             };
-            height < lowest
+            id.height() < lowest
         })
+    }
+
+    /// Whether `chunk`'s contract code is below the witness kind's lowest needed height, which
+    /// code shares.
+    pub(super) fn code_expired(&self, chunk: &AtHeight<SpiceChunkId>) -> bool {
+        self.lowest_needed.is_some_and(|lowest_needed| chunk.height() < lowest_needed.witnesses)
     }
 
     /// The lowest needed height of any kind; `None` until first seen.

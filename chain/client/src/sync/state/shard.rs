@@ -357,7 +357,7 @@ async fn apply_state_part(
         &state_part,
         &epoch_id,
     )?;
-    tracing::debug!(target: "sync", ?key, "applied state part");
+    tracing::trace!(target: "sync", ?key, "applied state part");
 
     // Mark part as applied.
     let mut store_update = store.store_update();

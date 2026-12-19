@@ -109,6 +109,7 @@ pub fn setup_client(
         &genesis.config,
         epoch_config_store.clone(),
     );
+    epoch_manager.write().set_early_kickout_thresholds(shared_state.early_kickout_thresholds);
 
     let contract_cache: Box<dyn ContractRuntimeCache> = if *disable_compiled_contract_cache {
         Box::new(NoContractRuntimeCache)
@@ -219,6 +220,9 @@ pub fn setup_client(
                 &genesis.config,
                 epoch_config_store.clone(),
             );
+            view_epoch_manager
+                .write()
+                .set_early_kickout_thresholds(shared_state.early_kickout_thresholds);
             let view_shard_tracker = ShardTracker::new(
                 client_config.tracked_shards_config.clone(),
                 view_epoch_manager.clone(),
@@ -494,6 +498,7 @@ pub fn setup_client(
         Some(snapshot_callbacks),
     );
 
+    let contract_code_needs_sender = spice_data_distributor_adapter.as_sender();
     let spice_data_distributor_sender = test_loop.data.register_actor(
         identifier,
         spice_data_distributor_actor,
@@ -510,6 +515,8 @@ pub fn setup_client(
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
         spice_core_writer_adapter.as_sender(),
+        contract_code_needs_sender,
+        spice_chunk_validator_adapter.as_sender(),
         ApplyChunksSpawner::Custom(Arc::new(
             test_loop.async_computation_spawner(identifier, |_| Duration::milliseconds(80)),
         )),

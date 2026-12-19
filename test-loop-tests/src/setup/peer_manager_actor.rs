@@ -20,10 +20,7 @@ use near_network::client::{
 use near_network::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::shards_manager::ShardsManagerRequestFromNetwork;
-use near_network::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage,
-};
+use near_network::spice::data_distribution::SpiceChunkContractAccessesMessage;
 use near_network::spice::data_distribution::{SpiceDataRequestMessage, SpiceIncomingPartialData};
 use near_network::state_witness::{
     ChunkContractAccessesMessage, ChunkStateWitnessAckMessage, ContractCodeRequestMessage,
@@ -85,8 +82,6 @@ pub struct SpiceDataDistributorSenderForTestLoopNetwork {
     pub incoming_data: Sender<SpiceIncomingPartialData>,
     pub data_requests: Sender<SpiceDataRequestMessage>,
     pub contract_accesses: Sender<SpiceChunkContractAccessesMessage>,
-    pub contract_code_request: Sender<SpiceContractCodeRequestMessage>,
-    pub contract_code_response: Sender<SpiceContractCodeResponseMessage>,
 }
 
 /// This message is used to allow TestLoopPeerManagerActor to construct NetworkInfo for each
@@ -560,8 +555,8 @@ impl TestLoopNetworkSharedState {
     }
 
     /// Returns senders for the given peer, past the delivery rules.
-    /// Used for state sync which in production uses routed messages that can
-    /// traverse multiple hops and bypass direct connectivity restrictions.
+    /// Used for state sync, which in production uses Tier3 connections that the
+    /// requester opens to the host, whether or not the two are peers.
     fn senders_for_peer_direct(&self, peer_id: &PeerId) -> Arc<OneClientSenders> {
         let guard = self.0.lock();
         if guard.unresponsive_peer_ids.contains(peer_id) {
@@ -982,9 +977,9 @@ fn network_message_to_partial_witness_handler(
 }
 
 /// Handles state sync network messages: snapshot host advertisements and
-/// state part/header requests. State sync uses routed messages in production
-/// that can traverse multiple hops, so we bypass the peer blocklist via
-/// `senders_for_peer_direct` to simulate this relay behavior.
+/// state part/header requests. In production a requester opens a Tier3
+/// connection to the host, whether or not the two are peers, so we bypass the
+/// peer blocklist via `senders_for_peer_direct`.
 fn network_message_to_state_sync_handler(
     my_account_id: &AccountId,
     shared_state: TestLoopNetworkSharedState,
@@ -1206,20 +1201,6 @@ fn network_message_to_spice_data_distributor_handler(
                             RecvMessagePermit::none(),
                         ));
                 }
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            NetworkRequests::SpiceContractCodeRequest(target, request) => {
-                shared_state
-                    .senders_for_account(&outgoing, &target)
-                    .spice_data_distributor_actor
-                    .send(SpiceContractCodeRequestMessage(request, RecvMessagePermit::none()));
-                HandlerResult::Handled(NetworkResponses::NoResponse)
-            }
-            NetworkRequests::SpiceContractCodeResponse(target, response) => {
-                shared_state
-                    .senders_for_account(&outgoing, &target)
-                    .spice_data_distributor_actor
-                    .send(SpiceContractCodeResponseMessage(response, RecvMessagePermit::none()));
                 HandlerResult::Handled(NetworkResponses::NoResponse)
             }
             _ => HandlerResult::Unhandled(request),

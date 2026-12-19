@@ -196,6 +196,15 @@ pub struct LimitConfig {
     /// section) a contract may declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_globals_per_contract: Option<u64>,
+    /// If present, stores the maximum sum of entries across all element
+    /// segments in a contract. Repeated and overlapping entries are counted
+    /// individually.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segment_entries_per_contract: Option<u64>,
+    /// If present, stores max number of element segments in a contract,
+    /// including empty segments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segments_per_contract: Option<u64>,
     /// Number of blocks after which a yielded promise times out.
     pub yield_timeout_length_in_blocks: u64,
     /// Maximum number of bytes for payload passed over a yield resume.
@@ -239,6 +248,9 @@ pub struct Config {
     /// zero-gas nop) when a compiled module fails to load at
     /// `Module::deserialize`.
     pub fix_contract_loading_error: bool,
+
+    /// Use Wasmtime 48.0.11 instead of the older Wasmtime 45 engine.
+    pub wasmtime_48_0_11: bool,
 
     /// Enable the `UniversalAccounts` protocol feature, which makes `0u` ids
     /// implicit so a transfer can fund one before its state init is applied.
@@ -352,6 +364,7 @@ impl Config {
             linear_op_base_cost,
             linear_op_unit_cost,
             vm_kind,
+            wasmtime_48_0_11,
             limit_config,
         } = self;
 
@@ -405,6 +418,8 @@ impl Config {
             max_blocks_per_contract,
             max_types_per_contract,
             max_globals_per_contract,
+            max_element_segment_entries_per_contract,
+            max_element_segments_per_contract,
         } = limit_config;
 
         let mut buf = Vec::with_capacity(512);
@@ -444,6 +459,19 @@ impl Config {
         push_opt_u64(&mut buf, "max_blocks_per_contract", *max_blocks_per_contract);
         push_opt_u64(&mut buf, "max_types_per_contract", *max_types_per_contract);
         push_opt_u64(&mut buf, "max_globals_per_contract", *max_globals_per_contract);
+        if *wasmtime_48_0_11 {
+            push_tag(&mut buf, "wasmtime_48_0_11");
+        }
+        push_opt_u64(
+            &mut buf,
+            "max_element_segment_entries_per_contract",
+            *max_element_segment_entries_per_contract,
+        );
+        push_opt_u64(
+            &mut buf,
+            "max_element_segments_per_contract",
+            *max_element_segments_per_contract,
+        );
 
         let digest = CryptoHash::hash_bytes(&buf);
         u64::from_le_bytes(digest.0[..8].try_into().expect("8-byte prefix"))
@@ -559,10 +587,25 @@ mod tests {
         mod_stack.limit_config.max_stack_height += 1;
         assert_ne!(mod_stack.compilation_hash(), baseline);
 
-        let mut mod_globals = base;
+        let mut mod_globals = base.clone();
         mod_globals.limit_config.max_globals_per_contract =
             Some(mod_globals.limit_config.max_globals_per_contract.unwrap_or(0) + 1);
         assert_ne!(mod_globals.compilation_hash(), baseline);
+
+        let mut mod_wasmtime = base.clone();
+        mod_wasmtime.wasmtime_48_0_11 = !mod_wasmtime.wasmtime_48_0_11;
+        assert_ne!(mod_wasmtime.compilation_hash(), baseline);
+
+        let mut mod_elem_segments = base.clone();
+        mod_elem_segments.limit_config.max_element_segments_per_contract =
+            Some(mod_elem_segments.limit_config.max_element_segments_per_contract.unwrap_or(0) + 1);
+        assert_ne!(mod_elem_segments.compilation_hash(), baseline);
+
+        let mut mod_elem_entries = base;
+        mod_elem_entries.limit_config.max_element_segment_entries_per_contract = Some(
+            mod_elem_entries.limit_config.max_element_segment_entries_per_contract.unwrap_or(0) + 1,
+        );
+        assert_ne!(mod_elem_entries.compilation_hash(), baseline);
     }
 
     #[test]
@@ -581,6 +624,7 @@ mod tests {
     fn compilation_hash_matches_pinned_golden_value() {
         let mut config = Config::clone(&RuntimeConfig::test().wasm_config);
         config.vm_kind = super::VMKind::Wasmtime;
+        config.wasmtime_48_0_11 = false;
         config.regular_op_cost = 822_756;
         config.linear_op_base_cost = 648;
         config.linear_op_unit_cost = 64;
@@ -601,6 +645,8 @@ mod tests {
         config.limit_config.max_blocks_per_contract = None;
         config.limit_config.max_types_per_contract = Some(16_384);
         config.limit_config.max_globals_per_contract = None;
+        config.limit_config.max_element_segment_entries_per_contract = None;
+        config.limit_config.max_element_segments_per_contract = None;
 
         // Pinned digest guards against accidental tag, field-order, or encoding drift.
         assert_eq!(config.compilation_hash(), 1_396_867_495_547_672_563);
