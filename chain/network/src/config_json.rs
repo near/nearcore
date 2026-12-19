@@ -219,6 +219,12 @@ pub struct Config {
     /// connection. If unset, defaults to `DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_write_buffer_capacity_bytes: Option<usize>,
+    /// Size of the allowance for incoming messages of a single connection. Incoming messages
+    /// which fit in the allowance of their connection can be received when the semaphores
+    /// which limit the total size of the incoming messages have no permits left.
+    /// If unset, defaults to `DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_connection_allowance_bytes: Option<usize>,
 
     /// Configuration for Tier1 network.
     /// Tier1 network is a special network between validator nodes that provides faster
@@ -391,6 +397,7 @@ impl Default for Config {
             trusted_stun_servers: default_trusted_stun_servers(),
             outgoing_queue_limiter_capacity_bytes: None,
             max_write_buffer_capacity_bytes: None,
+            incoming_connection_allowance_bytes: None,
             tier1: Tier1Config::default(),
             experimental: ExperimentalConfig::default(),
         }

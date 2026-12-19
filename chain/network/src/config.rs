@@ -566,7 +566,9 @@ impl NetworkConfig {
             max_write_buffer_capacity_bytes: cfg
                 .max_write_buffer_capacity_bytes
                 .unwrap_or(DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES),
-            incoming_connection_allowance_bytes: DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES,
+            incoming_connection_allowance_bytes: cfg
+                .incoming_connection_allowance_bytes
+                .unwrap_or(DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES),
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(
