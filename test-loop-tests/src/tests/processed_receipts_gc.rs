@@ -1,8 +1,11 @@
 use crate::setup;
 use crate::setup::builder::TestLoopBuilder;
 use crate::utils::account::create_account_id;
+use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use assert_matches::assert_matches;
 use near_async::time::Duration;
+use near_chain::Error;
 use near_chain_configs::TrackedShardsConfig;
 use near_o11y::testonly::init_test_logger;
 use near_parameters::config::TEST_CONFIG_YIELD_TIMEOUT_LENGTH;
@@ -14,8 +17,11 @@ use near_primitives::receipt::{
     VersionedReceiptEnum,
 };
 use near_primitives::shard_layout::ShardLayout;
+use near_primitives::test_utils::create_user_test_signer;
+use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::{Balance, ShardId};
 use near_primitives::utils::get_block_shard_id;
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::{DBCol, ShardUId};
 use std::collections::HashSet;
 
@@ -663,4 +669,127 @@ fn test_cross_shard_receipt_to_tx_gc_on_source_only_node() {
         observer_store.get(DBCol::ReceiptToTx, receipt_id.as_ref()).is_none(),
         "ReceiptToTx for cross-shard receipt should be garbage collected on source-only observer"
     );
+}
+
+#[test]
+fn test_incoming_receipt_body_gc_on_receiver_only_node() {
+    init_test_logger();
+
+    // Setup: two shards, with the sender and the receiver on different ones, and an observer that
+    // tracks only the receiver's shard.
+    let sender = create_account_id("account0");
+    let receiver = create_account_id("account9");
+    let observer = create_account_id("observer");
+    let shard_layout = ShardLayout::multi_shard_custom(vec![create_account_id("account5")], 1);
+    let receiver_shard_uid = ShardUId::from_shard_id_and_layout(
+        shard_layout.account_id_to_shard_id(&receiver),
+        &shard_layout,
+    );
+    assert_ne!(shard_layout.account_id_to_shard_id(&sender), receiver_shard_uid.shard_id());
+    let mut env = TestLoopBuilder::new()
+        .shard_layout(shard_layout)
+        .epoch_length(EPOCH_LENGTH)
+        .gc_num_epochs_to_keep(GC_NUM_EPOCHS_TO_KEEP)
+        .add_user_accounts([&sender, &receiver], Balance::from_near(10))
+        .add_non_validator_client(&observer)
+        .config_modifier(move |config, client_index| {
+            if client_index == 0 {
+                config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            } else {
+                config.tracked_shards_config =
+                    TrackedShardsConfig::Shards(vec![receiver_shard_uid]);
+                // Collect garbage every block, so the check below does not wait for it.
+                config.gc.gc_step_period =
+                    Duration::milliseconds(setup::builder::MIN_BLOCK_PROD_TIME as i64);
+            }
+        })
+        .build();
+
+    // Apply: transfer from the sender's shard and run until the observer has applied the receipt
+    // its shard received.
+    let tx = env.validator().tx_send_money(&sender, &receiver, Balance::from_near(1));
+    let tx_hash = env.validator().submit_tx(tx);
+    env.validator_runner().run_until_outcome_available(tx_hash, Duration::seconds(10));
+    let receipt_id = env.validator().tx_receipt_id(tx_hash);
+    env.runner_for_account(&observer)
+        .run_until_outcome_available(receipt_id, Duration::seconds(10));
+
+    // Check: the observer stores the body, and the receipt refcounts match what the store
+    // references.
+    let observer_store = env.node_for_account(&observer).store();
+    assert!(observer_store.get(DBCol::Receipts, receipt_id.as_ref()).is_some());
+    env.runner_for_account(&observer).validate_store();
+
+    // Check: once the block is garbage collected, the body is gone.
+    env.runner_for_account(&observer)
+        .run_for_number_of_blocks(((GC_NUM_EPOCHS_TO_KEEP + 1) * EPOCH_LENGTH) as usize);
+    assert_execution_kept_up(&env);
+    assert_certification_kept_up(&env);
+    // TODO(#15356): assert this outside spice too. There the body comes with the sender shard's
+    // partial chunk, and GC never removes partial chunks of shards the node does not track.
+    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
+        assert!(observer_store.get(DBCol::Receipts, receipt_id.as_ref()).is_none());
+    }
+    env.runner_for_account(&observer).validate_store();
+}
+
+#[test]
+fn test_delayed_incoming_receipt_body_saved_before_it_executes() {
+    init_test_logger();
+
+    // Setup: two shards, with the sender and a contract on different ones. Each call below burns
+    // more than half a chunk's gas, so the contract's shard runs two of them per chunk.
+    let sender = create_account_id("account0");
+    let contract = create_account_id("account9");
+    let shard_layout = ShardLayout::multi_shard_custom(vec![create_account_id("account5")], 1);
+    assert_ne!(
+        shard_layout.account_id_to_shard_id(&sender),
+        shard_layout.account_id_to_shard_id(&contract)
+    );
+    let gas_limit = Gas::from_teragas(300);
+    let mut env = TestLoopBuilder::new()
+        .shard_layout(shard_layout)
+        .epoch_length(EPOCH_LENGTH)
+        .gas_limit(gas_limit)
+        .add_user_accounts([&sender, &contract], Balance::from_near(10))
+        .build();
+    let deploy_tx = env.validator().tx_deploy_test_contract(&contract);
+    env.validator_runner().run_tx(deploy_tx, Duration::seconds(10));
+
+    // Apply: send three calls in one chunk, so the third incoming receipt is delayed.
+    let gas_to_burn = Gas::from_gas(gas_limit.as_gas() / 2 + 1);
+    let nonce = env.validator().get_next_nonce(&sender);
+    let block_hash = env.validator().head().last_block_hash;
+    let tx_hashes: Vec<CryptoHash> = (0..3)
+        .map(|i| {
+            let tx = SignedTransaction::call(
+                nonce + i,
+                sender.clone(),
+                contract.clone(),
+                &create_user_test_signer(&sender),
+                Balance::ZERO,
+                "burn_gas_raw".to_owned(),
+                gas_to_burn.as_gas().to_le_bytes().to_vec(),
+                gas_limit,
+                block_hash,
+            );
+            env.validator().submit_tx(tx)
+        })
+        .collect();
+    for tx_hash in &tx_hashes {
+        env.validator_runner().run_until_outcome_available(*tx_hash, Duration::seconds(10));
+    }
+    let receipt_ids: Vec<CryptoHash> =
+        tx_hashes.iter().map(|tx_hash| env.validator().tx_receipt_id(*tx_hash)).collect();
+    env.validator_runner().run_until_outcome_available(receipt_ids[0], Duration::seconds(10));
+
+    // Check: the third receipt has not executed yet, but its body is already saved, as when a
+    // partial chunk carries it.
+    let validator = env.validator();
+    assert_matches!(validator.get_execution_outcome(&receipt_ids[2]), Err(Error::DBNotFoundErr(_)));
+    assert!(validator.store().get(DBCol::Receipts, receipt_ids[2].as_ref()).is_some());
+
+    // Check: once it executes, the receipt refcounts still match what the store references.
+    env.validator_runner().run_until_outcome_available(receipt_ids[2], Duration::seconds(10));
+    env.validator_runner().validate_store();
 }

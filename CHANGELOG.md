@@ -6,6 +6,8 @@
 
 ### Non-protocol Changes
 
+* Removed the legacy static debug UI: the `/debug` landing page and `/debug/pages/{page}` catch-all are no longer served, and the `experimental_debug_pages_src_path` RPC config option is gone (nodes log a warning if it is still present in `config.json` and can have it removed). Use the React UI in `tools/debug-ui/` instead. The `/debug/api/*` and `/debug/client_config` JSON endpoints that the UI consumes are unchanged. ([#17180](https://github.com/near/nearcore/pull/17180))
+* Debug-API timestamps (fields of type `near_time::Utc` under `/debug/api/validator_status`) are now serialized as ISO-8601 strings instead of the `time` crate's default 9-element tuple. `ChunkCollection` also now carries an explicit `shard_id`. These endpoints have no stability guarantees and are intended for the debug UI only. ([#17180](https://github.com/near/nearcore/pull/17180))
 * Removed the unused `resharding_config` options `retry_delay`, `initial_delay` and `max_poll_time`. Nodes ignore them and log a warning about unrecognized fields; they can be deleted from `config.json`.
 * All state request server threads share one throttle window, which admits `state_requests_per_throttle_period` times `state_request_server_threads` requests (120 per 30 seconds by default).
 * Global contract code RPC queries now use the first shard for which the local node has state at the queried block, instead of always using the epoch's first shard, avoiding spurious `UNAVAILABLE_SHARD` errors on nodes that track only a subset of shards. ([#17051](https://github.com/near/nearcore/pull/17051))
@@ -19,6 +21,9 @@
 * A node reserves some of its inbound Tier 3 connection capacity for validators. `network.inbound_tier3_connections_reserved_for_validators` defaults to a quarter of `network.max_inbound_tier3_connections`.
 * `view_state dump_tx` now also dumps external contract calls (ECCs), as base64 of their borsh encoding like signed transactions. `view_state apply_tx` accepts the outcome id of an included ECC, and `view_state apply_range --only-contracts` counts an ECC as a contract transaction.
 * The `view_access_key`, `view_gas_key_nonces` and `single_access_key_changes` requests also accept a key handle (`ml-dsa-65-hash:...`) as `public_key`. In the Rust API these `public_key` fields, and the ones in the unknown access key and gas key errors, are now a `PublicKeyOrHandle` instead of a `PublicKey`.
+* Nodes now enforce [`network.decode_memory_limits`](docs/advanced_configuration/networking.md#decode-memory-limits) on borsh message bodies. They drop a message that takes up more memory than its limit and keep the connection open. ([#16925](https://github.com/near/nearcore/pull/16925))
+* The new histogram `near_peer_message_decode_charged_bytes` shows how much memory decoded borsh messages take up, by message size class. `near_dropped_message_by_type_and_reason_count` reports messages over their limit as `DecodeMemoryLimitExceeded`. ([#16925](https://github.com/near/nearcore/pull/16925))
+* Removed the `network.experimental.direct_state_requests_disabled` option: a node always requests state directly from snapshot hosts, the default since 2.15.
 
 ## [2.15.0]
 

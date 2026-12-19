@@ -735,19 +735,6 @@ impl Chain {
         create_light_client_block_view(&final_block_header, chain_store, Some(next_block_producers))
     }
 
-    pub fn save_block(&mut self, block: MaybeValidated<Arc<Block>>) {
-        if self.chain_store.get_block(block.hash()).is_ok() {
-            return;
-        }
-        let mut chain_store_update = ChainStoreUpdate::new(&mut self.chain_store);
-
-        chain_store_update.save_block(block.into_inner());
-        // We don't need to increase refcount for `prev_hash` at this point
-        // because this is the block before State Sync.
-
-        chain_store_update.commit();
-    }
-
     /// Keeps the sync hash block until state sync is done: it cannot be processed
     /// before its parent's state is there. Replaces a block kept for an earlier
     /// sync hash.
@@ -1084,6 +1071,12 @@ impl Chain {
 
             if ProtocolFeature::Spice.enabled(epoch_protocol_version) {
                 validate_spice_chunk_endorsements_in_header(header)?;
+                // With spice chunks don't contain prev_state_roots, so the block producer sets
+                // the header state root to the default hash.
+                // TODO(spice): check against the state root of the appropriate executed block.
+                if header.prev_state_root() != &CryptoHash::default() {
+                    return Err(Error::InvalidStateRoot);
+                }
             } else {
                 validate_chunk_endorsements_in_header(self.epoch_manager.as_ref(), header)?;
             }

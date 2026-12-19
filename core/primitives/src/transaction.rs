@@ -228,14 +228,6 @@ impl Transaction {
         }
     }
 
-    /// Check if this transaction version uses gas keys (requires `Transaction::V1`).
-    pub fn gas_keys_required(&self) -> bool {
-        match self {
-            Transaction::V0(_) => false,
-            Transaction::V1(_) => true,
-        }
-    }
-
     pub fn nonce_mode(&self) -> NonceMode {
         match self {
             Transaction::V0(_) => NonceMode::Monotonic,

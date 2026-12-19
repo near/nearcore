@@ -921,6 +921,21 @@ fn ml_dsa_65_secret_from_seed(
     Ok(MlDsa65SecretKey(Box::new(arr)))
 }
 
+/// Verifies an ML-DSA-65 signature over `message` against `public_key` using
+/// the FIPS 204 pure ML-DSA mode with an empty context string.
+///
+/// Accepts raw fixed-size byte-array references so callers with borrowed slices
+/// (such as the `ml_dsa_verify` VM host function) can verify without heap
+/// allocations or copying.
+pub fn ml_dsa_65_verify(
+    signature: &[u8; ML_DSA_65_SIGNATURE_LENGTH],
+    message: &[u8],
+    public_key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH],
+) -> bool {
+    let unparsed = UnparsedPublicKey::new(&ML_DSA_65, &public_key[..]);
+    unparsed.verify(message, &signature[..]).is_ok()
+}
+
 /// Build an [`MlDsa65SecretKey`] from a 32-byte seed.
 ///
 /// Wraps `PqdsaKeyPair::from_seed`.
@@ -1171,8 +1186,7 @@ impl Signature {
                 SECP256K1.verify_ecdsa(&message, &sig, &pub_key).is_ok()
             }
             (Signature::MLDSA65(signature), PublicKey::MLDSA65(public_key)) => {
-                let unparsed = UnparsedPublicKey::new(&ML_DSA_65, &public_key.0[..]);
-                unparsed.verify(data, &signature.0[..]).is_ok()
+                ml_dsa_65_verify(&signature.0, data, &public_key.0)
             }
             _ => false,
         }
@@ -1912,5 +1926,35 @@ mod tests {
         );
         let sig = sk.sign(KAT_MESSAGE);
         assert!(sig.verify(KAT_MESSAGE, &pk), "self-produced signature must verify");
+    }
+
+    #[cfg(feature = "rand")]
+    #[test]
+    fn test_ml_dsa_65_verify_raw_matches_signature_verify() {
+        let sk = SecretKey::from_seed(KeyType::MLDSA65, "raw-verify-seed");
+        let pk = sk.public_key();
+        let msg = b"raw-verify-message";
+        let sig = sk.sign(msg);
+
+        let PublicKey::MLDSA65(pk_bytes) = &pk else { unreachable!() };
+        let Signature::MLDSA65(sig_bytes) = &sig else { unreachable!() };
+
+        assert!(super::ml_dsa_65_verify(&sig_bytes.0, msg, &pk_bytes.0));
+
+        // Tampered message, tampered signature, wrong key, and all-zero key must fail.
+        assert!(!super::ml_dsa_65_verify(&sig_bytes.0, b"wrong-message", &pk_bytes.0));
+
+        let mut bad_sig = sig_bytes.0.clone();
+        bad_sig[0] ^= 0x01;
+        assert!(!super::ml_dsa_65_verify(&bad_sig, msg, &pk_bytes.0));
+
+        let other_pk = SecretKey::from_seed(KeyType::MLDSA65, "other-seed").public_key();
+        let PublicKey::MLDSA65(other_pk_bytes) = &other_pk else { unreachable!() };
+        assert!(!super::ml_dsa_65_verify(&sig_bytes.0, msg, &other_pk_bytes.0));
+        assert!(!super::ml_dsa_65_verify(
+            &sig_bytes.0,
+            msg,
+            &[0u8; super::ML_DSA_65_PUBLIC_KEY_LENGTH]
+        ));
     }
 }

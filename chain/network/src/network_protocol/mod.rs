@@ -5,7 +5,8 @@ mod peer;
 mod proto_conv;
 mod state_sync;
 mod trace_context;
-use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
+use borsh::error::LimitExceeded;
+use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize, Budget};
 use bytesize::{KIB, MIB};
 pub use edge::*;
 pub use message_kind::*;
@@ -21,8 +22,6 @@ use near_primitives::stateless_validation::contract_distribution::ContractCodeRe
 use near_primitives::stateless_validation::contract_distribution::ContractCodeResponse;
 use near_primitives::stateless_validation::contract_distribution::PartialEncodedContractDeploys;
 use near_primitives::stateless_validation::contract_distribution::SpiceChunkContractAccesses;
-use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeRequest;
-use near_primitives::stateless_validation::contract_distribution::SpiceContractCodeResponse;
 use near_primitives::stateless_validation::partial_witness::{
     PartialEncodedStateWitness, VersionedPartialEncodedStateWitness,
 };
@@ -43,7 +42,7 @@ mod _proto {
     include!(concat!(env!("OUT_DIR"), "/proto/mod.rs"));
 }
 
-use crate::config::NetworkTransitionConfig;
+use crate::config::{DecodeMemoryLimits, NetworkTransitionConfig};
 use crate::network_protocol::proto_conv::trace_context::{
     extract_span_context, inject_trace_context,
 };
@@ -764,6 +763,23 @@ pub enum ParsePeerMessageError {
     ProtoConv(#[source] proto_conv::ParsePeerMessageError),
     #[error("BorshDecode")]
     BorshDecode(#[from] io::Error),
+    #[error("MissingHeader")]
+    MissingHeader,
+    #[error("DecodeMemoryLimitExceeded({kind:?})")]
+    DecodeMemoryLimitExceeded {
+        kind: PeerMessageKind,
+        #[source]
+        exceeded: LimitExceeded,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodedFrames {
+    pub msg: PeerMessage,
+    /// The header of a borsh-encoded message.
+    pub header: Option<PeerMessageHeader>,
+    /// The bytes charged by the bounded decode of a borsh-encoded body.
+    pub charged_bytes: Option<usize>,
 }
 
 impl PeerMessage {
@@ -791,10 +807,11 @@ impl PeerMessage {
         }
     }
 
-    /// Deserializes a message from its frames, also returning the parsed borsh header, if any.
+    /// The header kind selects the borsh budget. The caller must check it against the decoded body.
     pub(crate) fn deserialize_frames(
         frames: &PeerMessageFrames,
-    ) -> Result<(Option<PeerMessageHeader>, PeerMessage), ParsePeerMessageError> {
+        limits: &DecodeMemoryLimits,
+    ) -> Result<DecodedFrames, ParsePeerMessageError> {
         let span = tracing::trace_span!(target: "network", "deserialize").entered();
         match frames.encoding {
             Encoding::Proto => {
@@ -806,16 +823,31 @@ impl PeerMessage {
                 }
                 let msg =
                     (&proto_msg).try_into().map_err(|err| ParsePeerMessageError::ProtoConv(err))?;
-                Ok((None, msg))
+                Ok(DecodedFrames { msg, header: None, charged_bytes: None })
             }
             Encoding::Borsh => {
                 let header =
-                    frames.header.as_deref().map(PeerMessageHeader::try_from_slice).transpose()?;
-                if let Some(span_context) = header.as_ref().and_then(|h| h.trace_context()) {
+                    frames.header.as_deref().ok_or(ParsePeerMessageError::MissingHeader)?;
+                let header = PeerMessageHeader::try_from_slice(header)?;
+                if let Some(span_context) = header.trace_context() {
                     span.clone().or_current().add_link(span_context.span_context());
                 }
-                let msg = PeerMessage::try_from_slice(&frames.body)?;
-                Ok((header, msg))
+                let kind = header.kind();
+                let mut budget = Budget::from_bytes(kind.decode_memory_limit(limits));
+                let msg = PeerMessage::try_from_slice_bounded(&frames.body, &mut budget).map_err(
+                    |err| match LimitExceeded::from_io_error(&err) {
+                        Some(exceeded) => ParsePeerMessageError::DecodeMemoryLimitExceeded {
+                            kind,
+                            exceeded: *exceeded,
+                        },
+                        None => ParsePeerMessageError::BorshDecode(err),
+                    },
+                )?;
+                Ok(DecodedFrames {
+                    msg,
+                    header: Some(header),
+                    charged_bytes: Some(budget.used_bytes()),
+                })
             }
         }
     }
@@ -951,9 +983,6 @@ impl TieredMessageBody {
             RoutedMessageBody::VersionedChunkEndorsement(chunk_endorsement) => {
                 T1MessageBody::VersionedChunkEndorsement(chunk_endorsement).into()
             }
-            RoutedMessageBody::StatePartRequest(state_part_request) => {
-                T2MessageBody::StatePartRequest(state_part_request).into()
-            }
             RoutedMessageBody::ChunkContractAccesses(chunk_contract_accesses) => {
                 T1MessageBody::ChunkContractAccesses(chunk_contract_accesses).into()
             }
@@ -967,12 +996,6 @@ impl TieredMessageBody {
                 T2MessageBody::PartialEncodedContractDeploys(partial_encoded_contract_deploys)
                     .into()
             }
-            RoutedMessageBody::StateHeaderRequest(state_header_request) => {
-                T2MessageBody::StateHeaderRequest(state_header_request).into()
-            }
-            RoutedMessageBody::StateRequestAck(state_request_ack) => {
-                T2MessageBody::StateRequestAck(state_request_ack).into()
-            }
             RoutedMessageBody::SpicePartialData(spice_partial_data) => {
                 T1MessageBody::SpicePartialData(spice_partial_data).into()
             }
@@ -984,12 +1007,6 @@ impl TieredMessageBody {
             }
             RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
                 T1MessageBody::SpiceChunkContractAccesses(accesses).into()
-            }
-            RoutedMessageBody::SpiceContractCodeRequest(request) => {
-                T1MessageBody::SpiceContractCodeRequest(request).into()
-            }
-            RoutedMessageBody::SpiceContractCodeResponse(response) => {
-                T1MessageBody::SpiceContractCodeResponse(response).into()
             }
             RoutedMessageBody::VersionedPartialEncodedStateWitness(witness) => {
                 T1MessageBody::VersionedPartialEncodedStateWitness(witness).into()
@@ -1025,6 +1042,7 @@ impl From<T2MessageBody> for TieredMessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T1MessageBody {
@@ -1041,8 +1059,6 @@ pub enum T1MessageBody {
     SpiceChunkEndorsement(SpiceChunkEndorsement) = 10,
     SpiceDataRequest(SpiceDataRequest) = 11,
     SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 12,
-    SpiceContractCodeRequest(SpiceContractCodeRequest) = 13,
-    SpiceContractCodeResponse(SpiceContractCodeResponse) = 14,
     VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 15,
     VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 16,
 }
@@ -1082,6 +1098,7 @@ impl T1MessageBody {
     ProtocolSchema,
     Debug,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T2MessageBody {
@@ -1097,10 +1114,7 @@ pub enum T2MessageBody {
     Ping(Ping) = 5,
     Pong(Pong) = 6,
     ChunkStateWitnessAck(ChunkStateWitnessAck) = 7,
-    StatePartRequest(StatePartRequest) = 8,
     PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 9,
-    StateHeaderRequest(StateHeaderRequest) = 10,
-    StateRequestAck(StateRequestAck) = 11,
     // Moved to T1
     // PartialEncodedChunkForward(PartialEncodedChunkForwardMsg) = 12,
 }
@@ -1185,19 +1199,14 @@ pub enum RoutedMessageBody {
     PartialEncodedStateWitness(PartialEncodedStateWitness) = 22,
     PartialEncodedStateWitnessForward(PartialEncodedStateWitness) = 23,
     VersionedChunkEndorsement(ChunkEndorsement) = 24,
-    StatePartRequest(StatePartRequest) = 27,
     ChunkContractAccesses(ChunkContractAccesses) = 28,
     ContractCodeRequest(ContractCodeRequest) = 29,
     ContractCodeResponse(ContractCodeResponse) = 30,
     PartialEncodedContractDeploys(PartialEncodedContractDeploys) = 31,
-    StateHeaderRequest(StateHeaderRequest) = 32,
     SpicePartialData(SpicePartialData) = 33,
-    StateRequestAck(StateRequestAck) = 34,
     SpiceChunkEndorsement(SpiceChunkEndorsement) = 35,
     SpiceDataRequest(SpiceDataRequest) = 36,
     SpiceChunkContractAccesses(SpiceChunkContractAccesses) = 37,
-    SpiceContractCodeRequest(SpiceContractCodeRequest) = 38,
-    SpiceContractCodeResponse(SpiceContractCodeResponse) = 39,
     VersionedPartialEncodedStateWitness(VersionedPartialEncodedStateWitness) = 40,
     VersionedPartialEncodedStateWitnessForward(VersionedPartialEncodedStateWitness) = 41,
 }
@@ -1279,11 +1288,6 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::VersionedChunkEndorsement(_) => {
                 write!(f, "VersionedChunkEndorsement")
             }
-            RoutedMessageBody::StatePartRequest(request) => write!(
-                f,
-                "StatePartRequest(sync_hash={:?}, shard_id={:?}, part_idx={:?})",
-                request.sync_hash, request.shard_id, request.part_idx,
-            ),
             RoutedMessageBody::ChunkContractAccesses(accesses) => {
                 write!(f, "ChunkContractAccesses(code_hashes={:?})", accesses.contracts())
             }
@@ -1294,16 +1298,6 @@ impl fmt::Debug for RoutedMessageBody {
             RoutedMessageBody::PartialEncodedContractDeploys(deploys) => {
                 write!(f, "PartialEncodedContractDeploys(part={:?})", deploys.part())
             }
-            RoutedMessageBody::StateHeaderRequest(request) => write!(
-                f,
-                "StateHeaderRequest(sync_hash={:?}, shard_id={:?})",
-                request.sync_hash, request.shard_id,
-            ),
-            RoutedMessageBody::StateRequestAck(ack) => write!(
-                f,
-                "StateRequestAck(sync_hash={:?}, shard_id={:?}, part_or_header={:?}, body={:?})",
-                ack.sync_hash, ack.shard_id, ack.part_or_header, ack.body,
-            ),
             RoutedMessageBody::SpicePartialData(spice_partial_data) => write!(
                 f,
                 "SpicePartialData(block_hash={:?}, sender={:?})",
@@ -1318,12 +1312,6 @@ impl fmt::Debug for RoutedMessageBody {
             }
             RoutedMessageBody::SpiceChunkContractAccesses(accesses) => {
                 write!(f, "SpiceChunkContractAccesses(code_hashes={:?})", accesses.contracts())
-            }
-            RoutedMessageBody::SpiceContractCodeRequest(request) => {
-                write!(f, "SpiceContractCodeRequest(code_hashes={:?})", request.contracts())
-            }
-            RoutedMessageBody::SpiceContractCodeResponse(response) => {
-                write!(f, "SpiceContractCodeResponse(chunk_id={:?})", response.chunk_id())
             }
             RoutedMessageBody::VersionedPartialEncodedStateWitness(_) => {
                 write!(f, "VersionedPartialEncodedStateWitness")
@@ -1380,12 +1368,6 @@ impl From<TieredMessageBody> for RoutedMessageBody {
                 T1MessageBody::SpiceChunkContractAccesses(accesses) => {
                     RoutedMessageBody::SpiceChunkContractAccesses(accesses)
                 }
-                T1MessageBody::SpiceContractCodeRequest(request) => {
-                    RoutedMessageBody::SpiceContractCodeRequest(request)
-                }
-                T1MessageBody::SpiceContractCodeResponse(response) => {
-                    RoutedMessageBody::SpiceContractCodeResponse(response)
-                }
                 T1MessageBody::VersionedPartialEncodedStateWitness(witness) => {
                     RoutedMessageBody::VersionedPartialEncodedStateWitness(witness)
                 }
@@ -1416,19 +1398,10 @@ impl From<TieredMessageBody> for RoutedMessageBody {
                 T2MessageBody::ChunkStateWitnessAck(chunk_state_witness_ack) => {
                     RoutedMessageBody::ChunkStateWitnessAck(chunk_state_witness_ack)
                 }
-                T2MessageBody::StatePartRequest(state_part_request) => {
-                    RoutedMessageBody::StatePartRequest(state_part_request)
-                }
                 T2MessageBody::PartialEncodedContractDeploys(partial_encoded_contract_deploys) => {
                     RoutedMessageBody::PartialEncodedContractDeploys(
                         partial_encoded_contract_deploys,
                     )
-                }
-                T2MessageBody::StateHeaderRequest(state_header_request) => {
-                    RoutedMessageBody::StateHeaderRequest(state_header_request)
-                }
-                T2MessageBody::StateRequestAck(state_request_ack) => {
-                    RoutedMessageBody::StateRequestAck(state_request_ack)
                 }
             },
         }

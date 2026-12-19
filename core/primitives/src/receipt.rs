@@ -1606,14 +1606,21 @@ pub enum ReceiptSource {
     /// receipts, PromiseResume, cross-shard receipts on a source-only node,
     /// GlobalContractDistribution receipts).
     ReceiptToTxGc = 3,
+    /// A receipt from the chunk's incoming receipts, whether the chunk processed, delayed or
+    /// postponed it. Recorded only under spice, where chunks carry no receipts; otherwise the
+    /// partial chunk that carries it stores its body.
+    Incoming = 4,
 }
 
 impl ReceiptSource {
-    /// Whether an entry tagged with this source records a receipt the chunk processed,
-    /// rather than an index entry to garbage-collect.
+    /// Whether an entry tagged with this source refcounts the receipt's body in `DBCol::Receipts`,
+    /// rather than being an index entry to garbage-collect.
     pub fn has_receipt_body(&self) -> bool {
         match self {
-            ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => true,
+            ReceiptSource::Local
+            | ReceiptSource::Delayed
+            | ReceiptSource::Instant
+            | ReceiptSource::Incoming => true,
             ReceiptSource::ReceiptToTxGc => false,
         }
     }

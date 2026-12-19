@@ -1,4 +1,4 @@
-use super::{CodedId, Decoded};
+use super::{AtHeight, CodedId, Decoded};
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_primitives::hash::hash;
 use near_primitives::merkle::{MerklePath, verify_path_with_index};
@@ -31,12 +31,11 @@ pub(super) struct ItemProducer {
     pub(super) commitment: Option<SpiceDataCommitment>,
 }
 
-/// A witness or a receipt proof produced by others and fetched by us, collected from
-/// erasure-coded parts, one ordinal per producer.
+/// A witness or a receipt proof, collected from erasure-coded parts, one ordinal per producer.
 pub(crate) struct CodedItem {
     pub(super) id: CodedId,
     /// Height of the item's block.
-    pub(crate) height: BlockHeight,
+    pub(super) height: BlockHeight,
     /// The item's producers, in the parts' encoding order.
     pub(super) producers: Vec<ItemProducer>,
     state: FetchState,
@@ -58,7 +57,9 @@ pub(super) enum CommitmentState {
 }
 
 impl CodedItem {
-    pub(crate) fn new(id: CodedId, height: BlockHeight, producers: Vec<AccountId>) -> Self {
+    pub(crate) fn new(id: AtHeight<CodedId>, producers: Vec<AccountId>) -> Self {
+        let height = id.height();
+        let id = id.into_id();
         let producers = producers
             .into_iter()
             .map(|account_id| ItemProducer { account_id, commitment: None })
@@ -66,7 +67,6 @@ impl CodedItem {
         Self { id, height, producers, state: FetchState::Fetching(HashMap::new()) }
     }
 
-    /// Drops the commitments; later parts are answered with `AlreadySettled`.
     pub(super) fn mark_done(&mut self) {
         self.state = FetchState::Done;
     }

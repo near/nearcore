@@ -1,7 +1,8 @@
 //! Fetch engine and serve side for SPICE data distribution.
 
+mod by_height;
 mod certification;
-mod code_chunks;
+mod chunk_codes;
 mod data_id;
 mod encode;
 mod heights;
@@ -13,17 +14,18 @@ mod pull;
 mod received;
 mod request;
 mod serve;
+mod serve_budget;
 mod serve_cap;
 
 use crate::spice::data_distributor_wire::Authenticated;
 use crate::spice::produces_shard_in;
-pub use data_id::{CodedId, DataId, ReceiptProofId};
-pub(crate) use data_id::{ContractCodeId, Decoded, RequestedId};
+pub(crate) use data_id::{AtHeight, ContractCodeId, Decoded};
+pub use data_id::{CodedId, ReceiptProofId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
 use heights::{ChainHeights, ExpiredHeights, LowestNeededHeights};
+use item::PartInsertResult;
 use item::VerifiedCodedPart;
 pub(crate) use item::{AssembledDataError, SpiceData};
-use item::{CodedItem, PartInsertResult};
 use items::Items;
 use near_async::time::Instant;
 use near_chain::{Block, Error};
@@ -37,6 +39,8 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
+use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::get_execution_results_key;
 use near_store::DBCol;
@@ -46,13 +50,16 @@ use orphans::OrphanPool;
 pub(crate) use policy::ServePolicies;
 pub(crate) use policy::contract_code::MAX_CONTRACT_SIZE;
 use policy::{receipt_proof, witness};
+use pull::{CodeAnswer, Deliveries, Pulls};
 pub(crate) use pull::{Config as PullConfig, PullRequest};
-use pull::{Deliveries, Pulls};
 pub(crate) use received::{ContractAccesses, ReceivedData};
 pub use request::RequesterFault;
 pub(crate) use request::{NonEmptyOrdinals, RequestedItem, Requester};
-pub(crate) use serve::{Push, PushError, ServeError, ServeOutcome, SpiceDataServer};
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub(crate) use serve::{
+    Push, PushError, ServeError, ServeOutcome, ServedCodedItem, ServedData, SpiceDataServer,
+};
+pub(crate) use serve_budget::Config as ServeConfig;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -204,6 +211,13 @@ impl ParkedOutput {
     }
 }
 
+/// The result of handling one contract accesses message.
+pub(crate) struct ContractAccessesOutput {
+    /// Code pulls to the sender as a newly recorded holder; empty for any other outcome.
+    pub(crate) pull_requests: Vec<PullRequest>,
+    pub(crate) outcome: ContractAccessesOutcome,
+}
+
 /// A change in which receipt proofs into one shard the chunk executor needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedChange {
@@ -212,6 +226,15 @@ pub enum NeedChange {
     /// No proof from a block below this height is needed.
     NoLongerNeededBelow(BlockHeight),
     /// No proof is needed: the shard is no longer applied.
+    NoLongerNeeded,
+}
+
+/// The contract code one chunk misses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeNeedChange {
+    /// The chunk misses `hashes` too.
+    Needed { hashes: HashSet<CodeHash> },
+    /// The chunk needs no contract code any more.
     NoLongerNeeded,
 }
 
@@ -314,14 +337,21 @@ impl SpiceDataManager {
 
     /// Whether an item for `id` exists, in any state.
     #[cfg(test)]
-    pub(crate) fn is_tracking(&self, id: &DataId) -> bool {
+    pub(crate) fn is_tracking(&self, id: &CodedId) -> bool {
         self.items.contains(id)
+    }
+
+    /// Whether the chunk `id` names misses its code.
+    #[cfg(test)]
+    pub(crate) fn is_tracking_code_need(&self, id: &ContractCodeId) -> bool {
+        self.items.code_needs().any(|need| need == *id)
     }
 
     /// Tracks the items a processed block needs or makes pullable, marks done the witnesses of
     /// the chunks it certifies, and settles what was parked for it. Idempotent. Fails only on a
     /// read of the block's stored chain or epoch data.
     fn track_block(&mut self, block: &Block) -> Result<ParkedOutput, Error> {
+        self.heights.update_highest_processed(block.header().height());
         let ids = self.needed_items(block.header())?;
         self.track_pushed(block.header(), ids)?;
         let opened = self.apply_core_statements(block)?;
@@ -338,7 +368,7 @@ impl SpiceDataManager {
     fn apply_core_statements(&mut self, block: &Block) -> Result<Vec<CodedId>, Error> {
         let opened = self.mark_pullable_by(block)?;
         for id in witness::certified_by(block) {
-            self.mark_done(&DataId::Coded(id.clone()));
+            self.mark_done(&id);
             self.orphans.take(&id);
         }
         Ok(opened)
@@ -347,24 +377,32 @@ impl SpiceDataManager {
     /// Starts tracking each of `ids`, pushed to this node from `block`, that it doesn't already have
     /// or track.
     fn track_pushed(&mut self, block: &BlockHeader, ids: Vec<CodedId>) -> Result<(), Error> {
-        let height = block.height();
         if self.is_fork_at_or_below_final_head(block)? {
             return Ok(());
         }
-        let new_items = ids
-            .into_iter()
-            .filter(|id| {
-                let data_id = DataId::Coded(id.clone());
-                !self.heights.expired(&data_id, height)
-                    && !self.items.contains(&data_id)
-                    && !self.is_done(id)
-            })
-            .map(|id| self.new_item(block, id))
-            .collect::<Result<Vec<_>, Error>>()?;
-        for item in new_items {
-            self.items.insert_push(item);
+        for id in ids {
+            let id = AtHeight::new(block, id);
+            let Some(admission) = self.items.admit_push(&self.heights, id) else {
+                continue;
+            };
+            if self.is_done(admission.id()) {
+                continue;
+            }
+            let producers = self.producers_of(block, admission.id())?;
+            self.items.insert_push(admission, producers);
         }
         Ok(())
+    }
+
+    /// The header of the block `id` belongs to, with `id` at that block's height; `None` while the
+    /// header is not stored.
+    fn block_header_of<Id: data_id::InBlock>(
+        &self,
+        id: Id,
+    ) -> Option<(Arc<BlockHeader>, AtHeight<Id>)> {
+        let header = self.chain_store.get_block_header_if_exists(id.block_hash())?;
+        let id = AtHeight::new(&header, id);
+        Some((header, id))
     }
 
     /// Whether `block` is off the canonical chain at or below the final head, so it can never be
@@ -374,12 +412,11 @@ impl SpiceDataManager {
             && self.canonical_block_hash(block.height())? != Some(*block.hash()))
     }
 
-    /// A new item for `id` from `block`.
-    fn new_item(&self, block: &BlockHeader, id: CodedId) -> Result<CodedItem, Error> {
+    /// The producers of the coded `id` from `block`.
+    fn producers_of(&self, block: &BlockHeader, id: &CodedId) -> Result<Vec<AccountId>, Error> {
         let epoch_info = self.epoch_manager.get_epoch_info(block.epoch_id())?;
         let shard_layout = self.epoch_manager.get_shard_layout(block.epoch_id())?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
-        Ok(CodedItem::new(id, block.height(), producers))
+        producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())
     }
 
     /// Applies a change in the receipt proofs into `to_shard` the chunk executor needs, and stops
@@ -414,25 +451,64 @@ impl SpiceDataManager {
         self.pulls.receipt_proofs_to_issue(now, &self.items, &mut self.delivered_items)
     }
 
-    /// Accepts contract accesses. Accesses for a block not known yet are kept until it is
-    /// processed. A sender that does not produce the chunk of a known block is at fault.
+    /// Applies a change in the contract code the chunk validator needs for `chunk`.
+    /// `NoLongerNeeded` forgets the chunk's code sources too. Returns the contract code pull
+    /// requests to send now.
+    pub(crate) fn on_contract_code_needs(
+        &mut self,
+        chunk: SpiceChunkId,
+        change: CodeNeedChange,
+        now: Instant,
+    ) -> Vec<PullRequest> {
+        match change {
+            CodeNeedChange::Needed { hashes } => {
+                if let Err(err) = self.track_needed_code(&chunk, hashes) {
+                    tracing::error!(target: "spice_data_distribution", ?err, ?chunk, "failed to track the contract code a chunk misses");
+                }
+            }
+            CodeNeedChange::NoLongerNeeded => self.release_code(chunk),
+        }
+        self.pulls.code_to_issue(now, &self.items, &mut self.delivered_items)
+    }
+
+    /// Accepts contract accesses, recording a producer of a known block's chunk as a holder of
+    /// the chunk's code: sending accesses proves it executed the chunk. Accesses for a block not
+    /// known yet are kept until it is processed. A sender that does not produce the chunk of a
+    /// known block is at fault. Only a newly recorded holder issues code pulls.
     pub(crate) fn on_contract_accesses(
         &mut self,
         accesses: Authenticated<ContractAccesses>,
+        now: Instant,
+    ) -> Result<ContractAccessesOutput, SenderFault> {
+        let outcome = self.record_code_holder(accesses)?;
+        let pull_requests = match outcome {
+            ContractAccessesOutcome::FromProducer(_) => {
+                self.pulls.code_to_issue(now, &self.items, &mut self.delivered_items)
+            }
+            ContractAccessesOutcome::Parked | ContractAccessesOutcome::NotWanted => Vec::new(),
+        };
+        Ok(ContractAccessesOutput { pull_requests, outcome })
+    }
+
+    /// Records the sender of `accesses` as a holder if its block is known and it produces the
+    /// chunk, and parks accesses for a block not known yet.
+    fn record_code_holder(
+        &mut self,
+        accesses: Authenticated<ContractAccesses>,
     ) -> Result<ContractAccessesOutcome, SenderFault> {
-        let chunk = &accesses.payload().chunk;
-        let Some(header) = self.chain_store.get_block_header_if_exists(&chunk.block_hash) else {
+        let Some((header, chunk)) = self.block_header_of(accesses.payload().chunk.clone()) else {
             return Ok(self.park_contract_accesses(accesses));
         };
         let sender = accesses.sender();
         match produces_shard_in(
             self.epoch_manager.as_ref(),
             header.epoch_id(),
-            chunk.shard_id,
+            chunk.id().shard_id,
             sender,
         ) {
             Ok(true) => {
-                if self.items.add_code_holder(chunk, header.height(), sender.clone()) {
+                let hashes = &accesses.payload().hashes;
+                if self.items.add_code_holder(&self.heights, &chunk, sender.clone(), hashes) {
                     Ok(ContractAccessesOutcome::FromProducer(accesses))
                 } else {
                     Ok(ContractAccessesOutcome::NotWanted)
@@ -447,23 +523,56 @@ impl SpiceDataManager {
         }
     }
 
-    /// Tracks the receipt proof `id`, which the chunk executor misses, unless it is tracked or
-    /// done, and makes it pullable. A proof pushed to this node is skipped below the kind's lowest
-    /// needed height, where it expires.
-    fn track_missing_receipt_proof(&mut self, id: &ReceiptProofId) -> Result<(), Error> {
-        let coded_id = CodedId::ReceiptProof(id.clone());
-        let data_id = DataId::Coded(coded_id.clone());
-        if self.items.contains(&data_id) || self.is_done(&coded_id) {
+    /// Records that `chunk` misses `hashes` too. Nothing for a chunk whose block header is not
+    /// stored, on a fork at or below the final head, or below the witness kind's lowest needed
+    /// height.
+    fn track_needed_code(
+        &mut self,
+        chunk: &SpiceChunkId,
+        hashes: HashSet<CodeHash>,
+    ) -> Result<(), Error> {
+        let Some((header, chunk_at_height)) = self.block_header_of(chunk.clone()) else {
+            tracing::debug!(target: "spice_data_distribution", ?chunk, "block header of a chunk missing code is not stored");
+            return Ok(());
+        };
+        if self.is_fork_at_or_below_final_head(&header)? {
             return Ok(());
         }
-        let block = self.chain_store.get_block_header(&id.source.block_hash)?;
+        self.items.add_code_need(&self.heights, &chunk_at_height, hashes);
+        Ok(())
+    }
+
+    /// Forgets the code `chunk` misses and its code sources.
+    fn release_code(&mut self, chunk: SpiceChunkId) {
+        let Some((_, chunk)) = self.block_header_of(chunk) else {
+            return;
+        };
+        self.items.release_code(&chunk);
+    }
+
+    /// Tracks the receipt proof `id`, which the chunk executor misses, unless it is tracked, done
+    /// or its source block header is not stored, and makes it pullable. A proof pushed to this
+    /// node is skipped below the kind's lowest needed height, where it expires.
+    fn track_missing_receipt_proof(&mut self, id: &ReceiptProofId) -> Result<(), Error> {
+        let coded_id = CodedId::ReceiptProof(id.clone());
+        if self.items.contains(&coded_id) || self.is_done(&coded_id) {
+            return Ok(());
+        }
+        let Some((block, proof)) = self.block_header_of(id.clone()) else {
+            tracing::debug!(target: "spice_data_distribution", ?id, "source block header of a missing receipt proof is not stored");
+            return Ok(());
+        };
         if self.is_fork_at_or_below_final_head(&block)? {
             return Ok(());
         }
-        let pushed = self.is_pushed_to_me(&coded_id)?;
-        if pushed && self.heights.expired(&data_id, block.height()) {
-            return Ok(());
-        }
+        let admission = if self.is_pushed_to_me(&coded_id)? {
+            let Some(admission) = self.items.admit_push(&self.heights, proof.clone().into()) else {
+                return Ok(());
+            };
+            Some(admission)
+        } else {
+            None
+        };
         let source = &id.source;
         debug_assert!(
             !block.is_spice()
@@ -473,13 +582,14 @@ impl SpiceDataManager {
                 ),
             "the chunk executor misses only receipt proofs from certified chunks",
         );
-        let item = self.new_item(&block, coded_id)?;
-        if pushed {
-            self.items.insert_push(item);
-        } else {
-            self.items.insert_pull_only(item);
+        let producers = self
+            .producers_of(&block, &coded_id)
+            .expect("epoch data of a stored header is readable");
+        match admission {
+            Some(admission) => self.items.insert_push(admission, producers),
+            None => self.items.insert_pull_only(proof, producers),
         }
-        self.items.mark_pullable(&data_id);
+        self.items.mark_pullable(&coded_id);
         Ok(())
     }
 
@@ -492,11 +602,10 @@ impl SpiceDataManager {
         if let Some(me) = &self.me() {
             let witnesses = witness::made_pullable_by(&self.chain_store, epoch_manager, me, block)?;
             for id in &witnesses {
-                let data_id = DataId::Coded(id.clone());
-                if !self.items.contains(&data_id) && self.may_still_be_tracked(id)? {
+                if !self.items.contains(id) && self.may_still_be_tracked(id)? {
                     let header = self.chain_store.get_block_header(id.block_hash())?;
                     self.track_pushed(&header, vec![id.clone()])?;
-                    if self.items.contains(&data_id) {
+                    if self.items.contains(id) {
                         opened.push(id.clone());
                     }
                 }
@@ -504,7 +613,6 @@ impl SpiceDataManager {
             ids.extend(witnesses);
         }
         for id in ids {
-            let id = DataId::Coded(id);
             if !self.items.is_marked_done(&id) {
                 self.items.mark_pullable(&id);
             }
@@ -598,7 +706,8 @@ impl SpiceDataManager {
     /// it. Otherwise the whole message is checked before any part is inserted, so a bad message
     /// leaves the item untouched. A checked message counts as the sender's answer to its pending
     /// request. Decoded data is checked against the commitment and the id before it is returned.
-    /// Contract code is checked against the code hash its id names.
+    /// Contract code is checked against the code hash its id names; code from a sender asked for
+    /// it is handed over, leaves every chunk missing it and is not pulled any more.
     pub(crate) fn on_parts_received(
         &mut self,
         data: Authenticated<ReceivedData>,
@@ -607,10 +716,20 @@ impl SpiceDataManager {
         let (id, commitment, parts) = match data {
             ReceivedData::Blob { id, blob } => {
                 if blob.code_hash() != &id.code_hash {
+                    // Until certification passes the highest processed height, so every chunk
+                    // known by then stops routing the code to the sender.
+                    let until = self.heights.highest_processed();
+                    self.pulls.record_bad_code_answer(&id.code_hash, sender, until);
                     return Err(SenderFault::CodeHashMismatch);
                 }
-                tracing::debug!(target: "spice_data_distribution", ?id, ?sender, "received contract code no one asked for");
-                return Ok(PartsOutcome::NotWanted);
+                return match self.pulls.code_answer(&id.code_hash, &sender) {
+                    CodeAnswer::Asked => {
+                        self.items.settle_code(blob.code_hash());
+                        self.pulls.forget_code(blob.code_hash());
+                        Ok(PartsOutcome::Decoded(Decoded::ContractCode(blob)))
+                    }
+                    CodeAnswer::NotAsked => Ok(PartsOutcome::NotWanted),
+                };
             }
             ReceivedData::Coded { id, commitment, parts } => (id, commitment, parts),
         };
@@ -629,7 +748,6 @@ impl SpiceDataManager {
         commitment: &SpiceDataCommitment,
         parts: Vec<SpiceDataPart>,
     ) -> Result<PartsOutcome, SenderFault> {
-        let id = &DataId::Coded(coded_id.clone());
         let item = self.items.coded_mut(coded_id);
         let item = item.expect("parts are added only to a tracked coded item");
         let total_parts = item.producers.len();
@@ -650,12 +768,15 @@ impl SpiceDataManager {
                     .ok_or(SenderFault::InvalidMerkleProof)?;
             verified.push(part);
         }
-        self.pulls.record_answer(id, &item.producers[producer_index].account_id);
+        self.pulls.record_answer(coded_id, &item.producers[producer_index].account_id);
         let encoder = self.encoders.entry(total_parts);
         for part in verified {
             match item.insert_part(&encoder, producer_index, part) {
                 PartInsertResult::Decoded(data) => {
-                    self.delivered_items.insert(id.clone(), None);
+                    self.delivered_items.insert(coded_id.clone(), None);
+                    if let Decoded::Witness(witness) = &data {
+                        self.record_witness_accesses(commitment, witness);
+                    }
                     return Ok(PartsOutcome::Decoded(data));
                 }
                 PartInsertResult::Garbage(error) => {
@@ -671,8 +792,23 @@ impl SpiceDataManager {
         Ok(PartsOutcome::Collecting)
     }
 
+    /// Records the contract accesses of `witness`, decoded under `commitment`, so the producers
+    /// bound to the commitment are sources of the code it accessed.
+    fn record_witness_accesses(
+        &mut self,
+        commitment: &SpiceDataCommitment,
+        witness: &SpiceChunkStateWitness,
+    ) {
+        let Some((_, chunk)) = self.block_header_of(witness.chunk_id().clone()) else {
+            return;
+        };
+        let hashes = witness.contract_accesses();
+        self.items.add_witness_accesses(&self.heights, &chunk, commitment.clone(), hashes);
+    }
+
     /// Records the lowest needed heights and stops tracking the items pushed to this node below
-    /// their kind's. Below the lowest one, processed blocks are forgotten.
+    /// their kind's, and the code chunks miss, their code sources and the code pulls below the
+    /// witness kind's. Below the lowest one, processed blocks are forgotten.
     fn on_lowest_needed(&mut self, lowest_needed: LowestNeededHeights) {
         let ExpiredHeights { receipt_proofs, witnesses } =
             self.heights.update_lowest_needed(lowest_needed);
@@ -680,19 +816,16 @@ impl SpiceDataManager {
             return;
         }
         let expired_receipt_proofs = receipt_proofs.into_iter().flat_map(|heights| {
-            self.items
-                .push_ids_in(heights)
-                .filter(|id| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
+            self.items.push_ids_in(heights).filter(|id| matches!(id, CodedId::ReceiptProof(_)))
         });
         let expired_witnesses = witnesses.clone().into_iter().flat_map(|heights| {
-            self.items
-                .push_ids_in(heights)
-                .filter(|id| matches!(id, DataId::Coded(CodedId::Witness(_))))
+            self.items.push_ids_in(heights).filter(|id| matches!(id, CodedId::Witness(_)))
         });
-        let expired: Vec<DataId> =
+        let expired: Vec<CodedId> =
             expired_receipt_proofs.chain(expired_witnesses).cloned().collect();
         if let Some(heights) = witnesses {
             self.items.prune_code_below(heights.end);
+            self.pulls.prune_code_below(heights.end);
         }
         for id in expired {
             self.remove_item(&id);
@@ -702,20 +835,21 @@ impl SpiceDataManager {
         }
     }
 
-    /// Removes the items at heights newly at or below the final head at `final_height` that are
-    /// off the canonical chain, which can never be applied, and every done receipt proof at or
-    /// below it. A done receipt proof is kept only to settle late parts, and the head of the shard
-    /// it goes to need not pass it: the shard may stop being applied. A done witness stays until
-    /// it expires: a fork above the final head can still list its chunk as uncertified.
+    /// Removes the items, and the code chunks miss and their code sources, at heights newly at or
+    /// below the final head at `final_height` that are off the canonical chain, which can never be
+    /// applied, and every done receipt proof at or below it. A done receipt proof is kept only to
+    /// settle late parts, and the head of the shard it goes to need not pass it: the shard may stop
+    /// being applied. A done witness stays until it expires: a fork above the final head can still
+    /// list its chunk as uncertified.
     fn on_final_head(&mut self, final_height: BlockHeight) {
         let Some(from) = self.heights.update_final_head(final_height) else {
             return;
         };
-        let mut removed: Vec<DataId> = self
+        let mut removed: Vec<CodedId> = self
             .items
-            .done_ids_in(..=final_height)
-            .filter(|id| matches!(id, DataId::Coded(CodedId::ReceiptProof(_))))
-            .cloned()
+            .done_receipt_proofs_in(..=final_height)
+            .map(|id| CodedId::ReceiptProof(id.clone()))
+            .inspect(|id| debug_assert!(self.items.is_marked_done(id), "a scheduled proof is done"))
             .collect();
         for height in self.items.heights_in((from, Bound::Included(final_height))) {
             let canonical = match self.canonical_block_hash(height) {
@@ -725,15 +859,8 @@ impl SpiceDataManager {
                     continue;
                 }
             };
-            removed.extend(
-                self.items
-                    .ids_in(height..=height)
-                    .filter(|(_, id)| {
-                        let DataId::Coded(id) = id;
-                        Some(*id.block_hash()) != canonical
-                    })
-                    .map(|(_, id)| id.clone()),
-            );
+            removed.extend(self.items.coded_off_canonical(height, canonical));
+            self.items.prune_code_off_canonical(height, canonical);
         }
         for id in removed {
             self.remove_item(&id);
@@ -751,12 +878,8 @@ impl SpiceDataManager {
 
     /// Marks the delivered items that are done, and stops pulling them.
     fn handle_done_items(&mut self) {
-        let done: Vec<DataId> = self
-            .delivered_items
-            .keys()
-            .filter(|id| matches!(id, DataId::Coded(id) if self.is_done(id)))
-            .cloned()
-            .collect();
+        let done: Vec<CodedId> =
+            self.delivered_items.keys().filter(|id| self.is_done(id)).cloned().collect();
         for id in done {
             self.mark_done(&id);
         }
@@ -764,7 +887,7 @@ impl SpiceDataManager {
 
     /// Stops pulling the tracked item `id` and settles its later parts; does nothing for an
     /// untracked one.
-    fn mark_done(&mut self, id: &DataId) {
+    fn mark_done(&mut self, id: &CodedId) {
         if !self.items.contains(id) {
             return;
         }
@@ -774,25 +897,11 @@ impl SpiceDataManager {
         self.items.mark_done(id);
     }
 
-    fn remove_item(&mut self, id: &DataId) {
-        if self.items.remove(id).is_none() {
+    fn remove_item(&mut self, id: &CodedId) {
+        if !self.items.remove(id) {
             return;
         }
         self.pulls.forget_requests(id);
         self.delivered_items.remove(id);
-    }
-}
-
-/// Removes `id` from `index` under `height`, dropping the height once it holds no id.
-fn remove_indexed(
-    index: &mut BTreeMap<BlockHeight, HashSet<DataId>>,
-    height: BlockHeight,
-    id: &DataId,
-) {
-    if let Some(ids) = index.get_mut(&height) {
-        ids.remove(id);
-        if ids.is_empty() {
-            index.remove(&height);
-        }
     }
 }

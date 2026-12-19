@@ -36,8 +36,8 @@ use near_primitives::types::{
 };
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    AccessKeyView, AccountView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
-    QueryResponse, QueryResponseKind,
+    AccessKeyView, AccountView, FinalExecutionOutcomeView, FinalExecutionOutcomeWithReceiptView,
+    FinalExecutionStatus, QueryRequest, QueryResponse, QueryResponseKind,
 };
 use near_store::Store;
 use near_store::adapter::StoreAdapter as _;
@@ -874,4 +874,32 @@ impl<'a> NodeRunner<'a> {
     fn calculate_block_distance_timeout(&self, num_blocks: usize) -> Duration {
         self.client().config.max_block_production_delay.get() * (num_blocks as u32 + 1)
     }
+}
+
+/// Asserts that a transaction status with receipts lists the receipt of every receipt outcome,
+/// except the first receipt of a transaction sent to the signer's own account, which the status
+/// does not list.
+pub fn assert_receipts_match_outcomes(outcome: &FinalExecutionOutcomeWithReceiptView) {
+    let final_outcome = &outcome.final_outcome;
+    let mut outcome_receipt_ids: HashSet<CryptoHash> =
+        final_outcome.receipts_outcome.iter().map(|receipt_outcome| receipt_outcome.id).collect();
+    let transaction = final_outcome.transaction.as_signed().unwrap();
+    if transaction.signer_id == transaction.receiver_id {
+        outcome_receipt_ids.remove(&final_outcome.transaction_outcome.outcome.receipt_ids[0]);
+    }
+    let receipt_ids: HashSet<CryptoHash> =
+        outcome.receipts.iter().map(|receipt| receipt.receipt_id).collect();
+    assert_eq!(outcome_receipt_ids, receipt_ids);
+}
+
+/// The tokens a transaction and all its receipts burnt. After its refunds land, the signer has
+/// paid its deposits plus this.
+pub fn total_tokens_burnt(outcome: &FinalExecutionOutcomeView) -> Balance {
+    outcome
+        .receipts_outcome
+        .iter()
+        .map(|receipt_outcome| receipt_outcome.outcome.tokens_burnt)
+        .fold(outcome.transaction_outcome.outcome.tokens_burnt, |total, burnt| {
+            total.checked_add(burnt).unwrap()
+        })
 }

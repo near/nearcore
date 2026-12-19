@@ -45,19 +45,6 @@ pub type Instant = std::time::Instant;
 pub type Utc = time::OffsetDateTime;
 pub type Duration = time::Duration;
 
-// By the definition of derive(PartialEq), Finite(...) < Infinite.
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-pub enum Deadline {
-    Finite(Instant),
-    Infinite,
-}
-
-impl From<Instant> for Deadline {
-    fn from(t: Instant) -> Deadline {
-        Deadline::Finite(t)
-    }
-}
-
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct DurationAsStdSchemaProvider {
     pub secs: i64,

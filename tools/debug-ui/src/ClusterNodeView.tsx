@@ -65,7 +65,7 @@ export const ClusterNodeView = ({
     return (
         <div className="cluster-node-view">
             <div className="addr">
-                <a target="_blank" rel="noreferrer" href={'http://' + addr + '/debug'}>
+                <a target="_blank" rel="noreferrer" href={`/${addr}/last_blocks`}>
                     {addr}
                 </a>
             </div>

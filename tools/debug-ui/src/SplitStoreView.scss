@@ -1,0 +1,17 @@
+.split-store-view {
+    padding: 10px;
+
+    ul {
+        line-height: 1.8;
+    }
+
+    .value {
+        font-family: monospace;
+        font-weight: bold;
+    }
+
+    .none {
+        color: gray;
+        font-style: italic;
+    }
+}

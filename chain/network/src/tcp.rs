@@ -28,9 +28,9 @@ pub enum Tier {
     /// Tier2 network is necessary to bootstrap Tier1 connections.
     T2,
     /// Tier3 connections are created ad hoc to directly transfer large messages, e.g. state parts.
-    /// Requests for state parts are routed over Tier2. A node receiving such a request initiates a
-    /// direct Tier3 connections to send the response. By sending large responses over dedicated
-    /// connections we avoid delaying other messages and we minimize network bandwidth usage.
+    /// A node requesting state parts connects to a snapshot host, which sends the responses over
+    /// the same connection. By sending large responses over dedicated connections we avoid
+    /// delaying other messages and we minimize network bandwidth usage.
     T3,
 }
 
