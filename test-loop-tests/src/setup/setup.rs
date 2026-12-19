@@ -491,7 +491,7 @@ pub fn setup_client(
                     events.send_with_delay(
                         "delayed spice apply result".to_string(),
                         Box::new(move |_| inner.send(msg)),
-                        delay_fn(&account_id).unwrap_or(Duration::ZERO),
+                        delay_fn(&account_id),
                     );
                 })
             }
