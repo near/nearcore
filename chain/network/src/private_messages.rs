@@ -1,5 +1,6 @@
 /// This file is contains all types used for communication between `Actors` within this crate.
 /// They are not meant to be used outside.
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::PeerMessage;
 use crate::peer_manager::connection;
@@ -25,4 +26,8 @@ pub(crate) struct SendMessage {
     /// message (state/epoch sync responses); other callers leave it None
     /// and acquire on the fly inside PeerActor::send_message.
     pub reserved_permit: Option<OutgoingPermit>,
+    /// For a routed message which this node forwards for another peer, the
+    /// class of the connection it was received on. `None` for all the other
+    /// messages. See `PeerActor::outgoing_semaphore_kind`.
+    pub forwarded_from: Option<MessageSemaphoreKind>,
 }

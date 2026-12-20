@@ -1,3 +1,4 @@
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::PeerInfo;
 use crate::tcp;
@@ -38,6 +39,23 @@ pub trait NetworkTransport: Send + Sync + 'static {
         // Default impl ignores the permit and falls back to plain send_message.
         // TestLoopTransport overrides this if it needs to track permits.
         let _ = permit;
+        self.send_message(tier, peer_id, msg)
+    }
+
+    /// Like `send_message`, for a routed message which this node forwards for
+    /// another peer. `received_on` is the class of the connection the message
+    /// was received on. A message received on an untrusted connection uses the
+    /// untrusted outgoing budget, whatever the class of the connection it is
+    /// sent on.
+    fn send_forwarded_message(
+        &self,
+        tier: tcp::Tier,
+        peer_id: PeerId,
+        msg: Arc<PeerMessage>,
+        received_on: MessageSemaphoreKind,
+    ) -> bool {
+        // Default impl is for transports without outgoing budgets.
+        let _ = received_on;
         self.send_message(tier, peer_id, msg)
     }
 

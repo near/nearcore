@@ -1,3 +1,4 @@
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::PeerInfo;
 use crate::peer::peer_actor::PeerActor;
@@ -197,6 +198,20 @@ impl NetworkTransport for TcpTransport {
             tcp::Tier::T1 => self.tier1.send_message_with_permit(peer_id, msg, Some(permit)),
             tcp::Tier::T2 => self.tier2.send_message_with_permit(peer_id, msg, Some(permit)),
             tcp::Tier::T3 => self.tier3.send_message_with_permit(peer_id, msg, Some(permit)),
+        }
+    }
+
+    fn send_forwarded_message(
+        &self,
+        tier: tcp::Tier,
+        peer_id: PeerId,
+        msg: Arc<PeerMessage>,
+        received_on: MessageSemaphoreKind,
+    ) -> bool {
+        match tier {
+            tcp::Tier::T1 => self.tier1.send_forwarded_message(peer_id, msg, received_on),
+            tcp::Tier::T2 => self.tier2.send_forwarded_message(peer_id, msg, received_on),
+            tcp::Tier::T3 => self.tier3.send_forwarded_message(peer_id, msg, received_on),
         }
     }
 

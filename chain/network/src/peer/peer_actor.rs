@@ -1,4 +1,5 @@
 use crate::accounts_data::AccountDataError;
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::atomic_cell::AtomicCell;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
@@ -411,10 +412,15 @@ impl PeerActor {
     }
 
     fn send_message(&self, msg: &PeerMessage) {
-        self.send_message_inner(msg, None);
+        self.send_message_inner(msg, None, None);
     }
 
-    fn send_message_inner(&self, msg: &PeerMessage, reserved_permit: Option<OutgoingPermit>) {
+    fn send_message_inner(
+        &self,
+        msg: &PeerMessage,
+        reserved_permit: Option<OutgoingPermit>,
+        forwarded_from: Option<MessageSemaphoreKind>,
+    ) {
         if let (PeerStatus::Ready(conn), PeerMessage::PeersRequest(_)) = (&self.peer_status, msg) {
             conn.last_time_peer_requested.store(Some(self.clock.now()));
         }
@@ -455,7 +461,28 @@ impl PeerActor {
             );
             return;
         };
-        self.send_frames(msg, msg.serialize_with_encoding(encoding), reserved_permit);
+        let frames = msg.serialize_with_encoding(encoding);
+        self.send_frames(msg, frames, reserved_permit, forwarded_from);
+    }
+
+    /// Returns the kind of the outgoing semaphore which limits a message sent
+    /// on this connection.
+    ///
+    /// It is the semaphore of the class of the connection, except for a
+    /// routed message which this node forwards for another peer and which
+    /// was received on an untrusted connection (`forwarded_from`). Such a
+    /// message is limited by the untrusted semaphore on any connection, so
+    /// that untrusted peers cannot use up the outgoing budget of the trusted
+    /// connections with messages addressed to the peers behind them.
+    fn outgoing_semaphore_kind(
+        &self,
+        forwarded_from: Option<MessageSemaphoreKind>,
+    ) -> MessageSemaphoreKind {
+        match forwarded_from {
+            Some(MessageSemaphoreKind::Untrusted) => MessageSemaphoreKind::Untrusted,
+            Some(MessageSemaphoreKind::TrustedTier1 | MessageSemaphoreKind::TrustedOutbound)
+            | None => self.framed.semaphore_kind(),
+        }
     }
 
     fn send_frames(
@@ -463,6 +490,7 @@ impl PeerActor {
         msg: &PeerMessage,
         frames: PeerMessageFrames,
         reserved_permit: Option<OutgoingPermit>,
+        forwarded_from: Option<MessageSemaphoreKind>,
     ) {
         if frames.body.len() > msg.max_size() {
             metrics::MessageDropped::TooLargeForType.inc_msg_type(msg.msg_variant());
@@ -475,7 +503,7 @@ impl PeerActor {
             return;
         }
         let bytes_len = frames.len();
-        let kind = self.framed.semaphore_kind();
+        let kind = self.outgoing_semaphore_kind(forwarded_from);
         // A message without a reserved permit takes its permits from the allowance of the
         // connection if the allowance has room.
         let allowance_permit = if reserved_permit.is_none() {
@@ -560,7 +588,7 @@ impl PeerActor {
             // before the encoding is negotiated.
             None => {
                 for &encoding in self.network_state.config.transition.connection_encodings() {
-                    self.send_frames(&msg, msg.serialize_with_encoding(encoding), None);
+                    self.send_frames(&msg, msg.serialize_with_encoding(encoding), None, None);
                 }
             }
         }
@@ -1541,11 +1569,13 @@ impl PeerActor {
                         }
                     }
                     RoutedAction::Forward(msg) => {
-                        self.network_state.send_message_to_peer(
+                        let received_on = self.framed.semaphore_kind();
+                        self.network_state.forward_message_to_peer(
                             &self.clock,
                             conn.tier,
                             msg,
                             &*self.tcp,
+                            received_on,
                         );
                     }
                     RoutedAction::Dropped => {}
@@ -1869,7 +1899,7 @@ impl messaging::Handler<SpanWrapped<SendMessage>> for PeerActor {
     fn handle(&mut self, msg: SpanWrapped<SendMessage>) {
         self.delay_if_registering(move |this| {
             let msg = msg.span_unwrap();
-            this.send_message_inner(&msg.message, msg.reserved_permit);
+            this.send_message_inner(&msg.message, msg.reserved_permit, msg.forwarded_from);
         });
     }
 }

@@ -739,6 +739,44 @@ impl NetworkState {
         msg: Box<RoutedMessage>,
         transport: &dyn NetworkTransport,
     ) -> bool {
+        self.route_message_to_peer(clock, tier, msg, transport, None)
+    }
+
+    /// Forwards a signed message of another peer towards its target.
+    /// `received_on` is the class of the connection the message was received
+    /// on. Return whether the message is sent or not.
+    pub fn forward_message_to_peer(
+        &self,
+        clock: &time::Clock,
+        tier: tcp::Tier,
+        msg: Box<RoutedMessage>,
+        transport: &dyn NetworkTransport,
+        received_on: MessageSemaphoreKind,
+    ) -> bool {
+        self.route_message_to_peer(clock, tier, msg, transport, Some(received_on))
+    }
+
+    /// Sends `msg` to the next peer on the route to its target.
+    /// `forwarded_from` is the class of the connection the message was
+    /// received on if this node forwards it for another peer, and `None` if
+    /// this node is its author.
+    fn route_message_to_peer(
+        &self,
+        clock: &time::Clock,
+        tier: tcp::Tier,
+        msg: Box<RoutedMessage>,
+        transport: &dyn NetworkTransport,
+        forwarded_from: Option<MessageSemaphoreKind>,
+    ) -> bool {
+        let send = |tier: tcp::Tier, peer_id: PeerId, msg: Box<RoutedMessage>| {
+            let msg = Arc::new(PeerMessage::Routed(msg));
+            match forwarded_from {
+                None => transport.send_message(tier, peer_id, msg),
+                Some(received_on) => {
+                    transport.send_forwarded_message(tier, peer_id, msg, received_on)
+                }
+            }
+        };
         let my_peer_id = self.config.node_id();
 
         // Check if the message is for myself and don't try to send it in that case.
@@ -762,11 +800,7 @@ impl NetworkState {
                     }
                     PeerIdOrHash::PeerId(peer_id) => peer_id.clone(),
                 };
-                return transport.send_message(
-                    tcp::Tier::T1,
-                    peer_id,
-                    Arc::new(PeerMessage::Routed(msg)),
-                );
+                return send(tcp::Tier::T1, peer_id, msg);
             }
             tcp::Tier::T2 => match self.tier2_find_route(&clock, msg.target()) {
                 Ok(peer_id) => {
@@ -781,11 +815,7 @@ impl NetworkState {
                             expected_response,
                         );
                     }
-                    return transport.send_message(
-                        tcp::Tier::T2,
-                        peer_id,
-                        Arc::new(PeerMessage::Routed(msg)),
-                    );
+                    return send(tcp::Tier::T2, peer_id, msg);
                 }
                 Err(find_route_error) => {
                     // TODO(MarX, #1369): Message is dropped here. Define policy for this case.
@@ -809,11 +839,7 @@ impl NetworkState {
                     }
                     PeerIdOrHash::PeerId(peer_id) => peer_id.clone(),
                 };
-                return transport.send_message(
-                    tcp::Tier::T3,
-                    peer_id,
-                    Arc::new(PeerMessage::Routed(msg)),
-                );
+                return send(tcp::Tier::T3, peer_id, msg);
             }
         }
     }

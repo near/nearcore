@@ -1,3 +1,4 @@
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::arc_mutex::ArcMutex;
 use crate::concurrency::atomic_cell::AtomicCell;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
@@ -158,9 +159,21 @@ impl Connection {
         msg: Arc<PeerMessage>,
         reserved_permit: Option<OutgoingPermit>,
     ) {
-        let msg_kind = msg.msg_variant().to_string();
+        self.send(SendMessage { message: msg, reserved_permit, forwarded_from: None });
+    }
+
+    /// Like `send_message`, for a routed message which this node forwards for
+    /// another peer. `received_on` is the class of the connection the message
+    /// was received on.
+    pub fn send_forwarded_message(&self, msg: Arc<PeerMessage>, received_on: MessageSemaphoreKind) {
+        let forwarded_from = Some(received_on);
+        self.send(SendMessage { message: msg, reserved_permit: None, forwarded_from });
+    }
+
+    fn send(&self, send_message: SendMessage) {
+        let msg_kind = send_message.message.msg_variant().to_string();
         tracing::trace!(target: "network", ?msg_kind, "sending message");
-        self.handle.send(SendMessage { message: msg, reserved_permit }.span_wrap());
+        self.handle.send(send_message.span_wrap());
     }
 }
 
@@ -424,6 +437,29 @@ impl Pool {
            num_connected_peers = pool.ready.len(),
            ?msg,
            "failed sending message: peer not connected"
+        );
+        false
+    }
+
+    /// Like `send_message`, for a routed message which this node forwards for
+    /// another peer. `received_on` is the class of the connection the message
+    /// was received on.
+    pub fn send_forwarded_message(
+        &self,
+        peer_id: PeerId,
+        msg: Arc<PeerMessage>,
+        received_on: MessageSemaphoreKind,
+    ) -> bool {
+        let pool = self.load();
+        if let Some(peer) = pool.ready.get(&peer_id) {
+            peer.send_forwarded_message(msg, received_on);
+            return true;
+        }
+        tracing::debug!(target: "network",
+           to = ?peer_id,
+           num_connected_peers = pool.ready.len(),
+           ?msg,
+           "failed forwarding message: peer not connected"
         );
         false
     }

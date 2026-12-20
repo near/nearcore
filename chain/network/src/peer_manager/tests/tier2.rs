@@ -1,7 +1,7 @@
 use super::hold_other_outgoing_permits;
 use crate::broadcast;
 use crate::concurrency::MessageSemaphoreKind;
-use crate::concurrency::MessageSemaphoreKind::{TrustedOutbound, Untrusted};
+use crate::concurrency::MessageSemaphoreKind::{TrustedOutbound, TrustedTier1, Untrusted};
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::testonly::{self as data, Chain};
 use crate::network_protocol::{Encoding, PeerMessage, PeersRequest, PeersResponse};
@@ -503,4 +503,145 @@ async fn message_needs_limiter_permits_without_outgoing_connection_allowance() {
             _ => None,
         })
         .await;
+}
+
+/// Takes all the permits of the outgoing semaphores of `kinds` of `pm`.
+async fn wait_for_all_outgoing_permits_of(
+    pm: &ActorHandler,
+    kinds: &'static [MessageSemaphoreKind],
+) -> Vec<OutgoingPermit> {
+    let limiter_capacity_bytes = pm.cfg.outgoing_queue_limiter_capacity_bytes;
+    pm.with_state(move |s| async move {
+        let mut permits = vec![];
+        for &kind in kinds {
+            let limiter = &s.outgoing_queue_limiter;
+            permits.push(limiter.acquire_for_test(kind, limiter_capacity_bytes).await);
+        }
+        permits
+    })
+    .await
+}
+
+/// Waits until `pm` handles the ping with `nonce`.
+async fn wait_for_ping(events: &mut broadcast::Receiver<Event>, nonce: u64) {
+    events
+        .recv_until(|ev| match ev {
+            Event::Ping(ping) => (ping.nonce == nonce).then_some(()),
+            _ => None,
+        })
+        .await
+}
+
+/// A routed message which a node forwards for another peer uses the untrusted
+/// outgoing semaphore if it was received on an untrusted connection, also when
+/// it is sent on a trusted connection. A routed message received on a trusted
+/// connection uses the semaphore of the connection it is sent on.
+#[tokio::test]
+async fn forwarded_message_from_untrusted_connection_uses_untrusted_outgoing_permits() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+
+    // The connections of the forwarder have no allowance, so every message
+    // which it sends needs permits of an outgoing semaphore.
+    let mut forwarder_cfg = chain.make_config(rng);
+    forwarder_cfg.outgoing_connection_allowance_bytes = 0;
+    let forwarder = start_pm(clock.clock(), TestDB::new(), forwarder_cfg, chain.clone()).await;
+    let untrusted_source =
+        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let trusted_source =
+        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let target_cfg = chain.make_config(rng);
+    let target = start_pm(clock.clock(), TestDB::new(), target_cfg, chain.clone()).await;
+
+    // The forwarder trusts the connections which it has dialed, and it
+    // doesn't trust the connection which the untrusted source has dialed.
+    untrusted_source.connect_to(&forwarder.peer_info(), tcp::Tier::T2).await;
+    forwarder.connect_to(&trusted_source.peer_info(), tcp::Tier::T2).await;
+    forwarder.connect_to(&target.peer_info(), tcp::Tier::T2).await;
+
+    let forwarder_id = forwarder.cfg.node_id();
+    let untrusted_source_id = untrusted_source.cfg.node_id();
+    let trusted_source_id = trusted_source.cfg.node_id();
+    let target_id = target.cfg.node_id();
+    tracing::info!(target:"test", "wait for the routes to the target through the forwarder");
+    untrusted_source
+        .wait_for_routing_table(&[
+            (forwarder_id.clone(), vec![forwarder_id.clone()]),
+            (trusted_source_id.clone(), vec![forwarder_id.clone()]),
+            (target_id.clone(), vec![forwarder_id.clone()]),
+        ])
+        .await;
+    trusted_source
+        .wait_for_routing_table(&[
+            (forwarder_id.clone(), vec![forwarder_id.clone()]),
+            (untrusted_source_id.clone(), vec![forwarder_id.clone()]),
+            (target_id.clone(), vec![forwarder_id.clone()]),
+        ])
+        .await;
+    forwarder
+        .wait_for_routing_table(&[
+            (untrusted_source_id.clone(), vec![untrusted_source_id.clone()]),
+            (trusted_source_id.clone(), vec![trusted_source_id.clone()]),
+            (target_id.clone(), vec![target_id.clone()]),
+        ])
+        .await;
+
+    tracing::info!(target:"test", "take all the untrusted outgoing permits of the forwarder");
+    let untrusted_permits = wait_for_all_outgoing_permits_of(&forwarder, &[Untrusted]).await;
+    let mut forwarder_events = forwarder.events.from_now();
+    let mut target_events = target.events.from_now();
+
+    tracing::info!(target:"test", "the forwarder forwards a ping of the trusted source");
+    let trusted_ping_nonce = 1;
+    trusted_source.send_ping(&clock.clock(), trusted_ping_nonce, target_id.clone()).await;
+    wait_for_ping(&mut target_events, trusted_ping_nonce).await;
+
+    tracing::info!(target:"test", "the forwarder drops a ping of the untrusted source");
+    let dropped_ping_nonce = 2;
+    untrusted_source.send_ping(&clock.clock(), dropped_ping_nonce, target_id.clone()).await;
+    // The forwarder handles the messages of the untrusted source in the order
+    // in which they were sent, so once it has handled this request, it has
+    // handled the ping. No node sends another request with this `max_peers`.
+    let source_marker = PeersRequest { max_peers: Some(7), max_direct_peers: None };
+    let source_marker_message = Arc::new(PeerMessage::PeersRequest(source_marker.clone()));
+    assert!(untrusted_source.tcp.tier2.send_message(forwarder_id.clone(), source_marker_message));
+    forwarder_events
+        .recv_until(|ev| match ev {
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersRequest(got)) => {
+                (got == source_marker).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    // The target handles the messages of the forwarder in the order in which
+    // they were sent, so it would handle the dropped ping before this request
+    // of the forwarder, which uses the trusted outbound semaphore.
+    let forwarder_marker = PeersRequest { max_peers: Some(8), max_direct_peers: None };
+    let forwarder_marker_message = Arc::new(PeerMessage::PeersRequest(forwarder_marker.clone()));
+    assert!(forwarder.tcp.tier2.send_message(target_id.clone(), forwarder_marker_message));
+    target_events
+        .recv_until(|ev| match ev {
+            Event::Ping(ping) => {
+                assert_ne!(ping.nonce, dropped_ping_nonce);
+                None
+            }
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersRequest(got)) => {
+                (got == forwarder_marker).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    tracing::info!(target:"test", "leave the forwarder only its untrusted outgoing permits");
+    drop(untrusted_permits);
+    let _trusted_permits =
+        wait_for_all_outgoing_permits_of(&forwarder, &[TrustedTier1, TrustedOutbound]).await;
+
+    tracing::info!(target:"test", "the forwarder forwards a ping of the untrusted source");
+    let delivered_ping_nonce = 3;
+    untrusted_source.send_ping(&clock.clock(), delivered_ping_nonce, target_id).await;
+    wait_for_ping(&mut target_events, delivered_ping_nonce).await;
 }
