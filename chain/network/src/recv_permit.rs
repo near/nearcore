@@ -1,3 +1,4 @@
+use crate::concurrency::MessageSemaphoreKind;
 use crate::stats::metrics;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -31,14 +32,6 @@ pub(crate) struct IncomingMessageSemaphores {
     pub connection_allowance_bytes: usize,
 }
 
-/// Selects one of the `IncomingMessageSemaphores`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IncomingMessageSemaphoreKind {
-    TrustedTier1,
-    TrustedOutbound,
-    Untrusted,
-}
-
 impl IncomingMessageSemaphores {
     /// Creates the semaphores with `num_permits` permits each, for
     /// connections with an allowance of `connection_allowance_bytes` permits.
@@ -48,38 +41,25 @@ impl IncomingMessageSemaphores {
         let untrusted = Arc::new(Semaphore::new(num_permits));
         let semaphores =
             Self { trusted_tier1, trusted_outbound, untrusted, connection_allowance_bytes };
-        for kind in IncomingMessageSemaphoreKind::ALL {
+        for kind in MessageSemaphoreKind::ALL {
             record_available_permits(kind, &semaphores.get(kind));
         }
         semaphores
     }
 
     /// Returns the semaphore selected by `kind`.
-    pub fn get(&self, kind: IncomingMessageSemaphoreKind) -> Arc<Semaphore> {
+    pub fn get(&self, kind: MessageSemaphoreKind) -> Arc<Semaphore> {
         match kind {
-            IncomingMessageSemaphoreKind::TrustedTier1 => self.trusted_tier1.clone(),
-            IncomingMessageSemaphoreKind::TrustedOutbound => self.trusted_outbound.clone(),
-            IncomingMessageSemaphoreKind::Untrusted => self.untrusted.clone(),
-        }
-    }
-}
-
-impl IncomingMessageSemaphoreKind {
-    pub const ALL: [Self; 3] = [Self::TrustedTier1, Self::TrustedOutbound, Self::Untrusted];
-
-    /// Label of the semaphore in the metrics.
-    pub fn metric_label(self) -> &'static str {
-        match self {
-            Self::TrustedTier1 => "trusted_tier1",
-            Self::TrustedOutbound => "trusted_outbound",
-            Self::Untrusted => "untrusted",
+            MessageSemaphoreKind::TrustedTier1 => self.trusted_tier1.clone(),
+            MessageSemaphoreKind::TrustedOutbound => self.trusted_outbound.clone(),
+            MessageSemaphoreKind::Untrusted => self.untrusted.clone(),
         }
     }
 }
 
 /// Sets the metric of the semaphore of the given kind to the number of
 /// permits it has available.
-fn record_available_permits(kind: IncomingMessageSemaphoreKind, semaphore: &Semaphore) {
+fn record_available_permits(kind: MessageSemaphoreKind, semaphore: &Semaphore) {
     metrics::INCOMING_SEMAPHORE_AVAILABLE_PERMITS
         .with_label_values(&[kind.metric_label()])
         .set(semaphore.available_permits() as i64);
@@ -95,7 +75,7 @@ pub struct RecvMessagePermit {
     /// Kind of the incoming semaphore the permit was taken from, or `None`
     /// if it was taken from the allowance of the connection, which has no
     /// metrics.
-    semaphore_kind: Option<IncomingMessageSemaphoreKind>,
+    semaphore_kind: Option<MessageSemaphoreKind>,
 }
 
 impl RecvMessagePermit {
@@ -103,7 +83,7 @@ impl RecvMessagePermit {
     /// `semaphore_kind`, or from the allowance of the connection if `None`.
     pub(crate) fn new(
         permit: OwnedSemaphorePermit,
-        semaphore_kind: Option<IncomingMessageSemaphoreKind>,
+        semaphore_kind: Option<MessageSemaphoreKind>,
     ) -> Self {
         if let Some(kind) = semaphore_kind {
             record_available_permits(kind, permit.semaphore());

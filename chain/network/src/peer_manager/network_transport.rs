@@ -24,9 +24,9 @@ pub trait NetworkTransport: Send + Sync + 'static {
     fn send_message(&self, tier: tcp::Tier, peer_id: PeerId, msg: Arc<PeerMessage>) -> bool;
 
     /// Like `send_message`, but the caller has already reserved bytes
-    /// against the global outgoing-queue limiter (e.g. before producing a
-    /// state-sync or epoch-sync response). The permit is shrunk to the
-    /// actual serialized size and released when the frame drains. Returns
+    /// against the outgoing queue limiter (e.g. before producing a state-sync
+    /// or epoch-sync response). The sender adjusts the reservation to the
+    /// actual connection and frame size and releases it when the frame drains. Returns
     /// false if the peer isn't connected; the permit is dropped in that case.
     fn send_message_with_permit(
         &self,

@@ -1,19 +1,23 @@
+use super::hold_other_outgoing_permits;
+use crate::concurrency::MessageSemaphoreKind::TrustedTier1;
 use crate::config;
 use crate::config::PEERS_RESPONSE_MAX_PEERS;
-use crate::network_protocol::testonly as data;
+use crate::network_protocol::testonly::{self as data, Chain};
 use crate::network_protocol::{
-    PeerAddr, PeerMessage, PeersRequest, PeersResponse, T1MessageBody, TieredMessageBody,
+    PeerAddr, PeerIdOrHash, PeerMessage, PeersRequest, PeersResponse, RawRoutedMessage,
+    T1MessageBody, TieredMessageBody,
 };
 use crate::peer::peer_actor::ClosingReason;
 use crate::peer_manager;
 use crate::peer_manager::network_state::INCOMING_SEMAPHORE_PERMITS;
 use crate::peer_manager::peer_manager_actor::Event;
-use crate::peer_manager::testonly::start as start_pm;
+use crate::peer_manager::testonly::{make_chain_info, start as start_pm};
 use crate::stun;
 use crate::tcp;
+use crate::tcp::Tier::T1;
 use crate::testonly::{Rng, make_rng};
 use crate::types::ReasonForBan;
-use near_async::time;
+use near_async::time::{self, FakeClock};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::block_header::{Approval, ApprovalInner};
 use near_primitives::validator_signer::ValidatorSigner;
@@ -21,6 +25,9 @@ use near_store::db::TestDB;
 use rand::Rng as _;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::test as tokio_test;
+use tokio::time::timeout;
 
 /// Constructs a random TIER1 message.
 fn make_block_approval(rng: &mut Rng, signer: &ValidatorSigner) -> Approval {
@@ -242,6 +249,51 @@ async fn tier1_messages_use_only_tier1_incoming_permits() {
     let clique = test_clique(rng, &test_clock, &pms[..]);
     let clique_result = tokio::time::timeout(clique_timeout, clique).await;
     clique_result.expect("TIER1 messages are not delivered");
+}
+
+/// The dialer's first handshake and the registered validator's reply both
+/// use TIER1 permits. Approvals can then travel in either direction.
+#[tokio_test]
+async fn tier1_messages_use_only_tier1_outgoing_permits() {
+    let rng = &mut make_rng(921853233);
+    let clock = FakeClock::default();
+    let chain = Arc::new(Chain::make(&clock, rng, 10));
+    let a = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let b = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let info = make_chain_info(&chain, &[&a.cfg, &b.cfg]);
+    a.set_chain_info(info.clone()).await;
+    b.set_chain_info(info).await;
+    let _a_permits = hold_other_outgoing_permits(&a, TrustedTier1).await;
+    let _b_permits = hold_other_outgoing_permits(&b, TrustedTier1).await;
+
+    let wait = Duration::from_secs(5);
+    timeout(wait, a.connect_to(&b.peer_info(), T1)).await.expect("handshake stalled");
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let mut events = to.events.from_now();
+        let signer = from.cfg.validator.signer.get().unwrap();
+        let body: TieredMessageBody =
+            T1MessageBody::BlockApproval(make_block_approval(rng, signer.as_ref())).into();
+        let target = to.cfg.node_id();
+        let msg =
+            RawRoutedMessage { target: PeerIdOrHash::PeerId(target.clone()), body: body.clone() };
+        let now = clock.clock();
+        from.with_state_and_transport(move |state, transport| async move {
+            let signed = PeerMessage::Routed(state.sign_message(&now, msg));
+            assert!(transport.send_message(T1, target, Arc::new(signed)));
+        })
+        .await;
+        timeout(
+            wait,
+            events.recv_until(|event| match event {
+                Event::MessageProcessed(T1, PeerMessage::Routed(got)) if got.body() == &body => {
+                    Some(())
+                }
+                _ => None,
+            }),
+        )
+        .await
+        .expect("approval stalled");
+    }
 }
 
 /// Test which spawns N validators, each with 1 proxy.

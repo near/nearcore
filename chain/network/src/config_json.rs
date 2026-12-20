@@ -210,9 +210,10 @@ pub struct Config {
     #[serde(default = "default_trusted_stun_servers")]
     pub trusted_stun_servers: Vec<stun::ServerAddr>,
 
-    /// Size of the semaphore which limits the total size of the messages queued for sending
-    /// across all the connections. Once exhausted, new outgoing messages are dropped.
-    /// If unset, defaults to `DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES`.
+    /// Outgoing queue limit in bytes for each of three groups: trusted TIER1 connections,
+    /// locally dialed TIER2 connections, and all other connections. When a group runs out
+    /// of space, new messages for that group are dropped. Defaults to 3 GiB per group
+    /// (9 GiB total).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing_queue_limiter_capacity_bytes: Option<usize>,
     /// Maximum capacity of the write buffer of a single connection. Exceeding it closes the

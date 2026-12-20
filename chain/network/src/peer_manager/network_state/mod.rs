@@ -6,8 +6,8 @@ use crate::client::{
     SpiceChunkEndorsementMessage, StateRequestUpdate, StateRequestUpdateMessage, TxStatusRequest,
     TxStatusResponse,
 };
-use crate::concurrency::demux;
 use crate::concurrency::outgoing_queue_limiter::OutgoingQueueLimiter;
+use crate::concurrency::{MessageSemaphoreKind, demux};
 use crate::config;
 use crate::network_protocol::{
     Edge, EdgeState, PartialEdgeInfo, PeerIdOrHash, PeerInfo, PeerMessage, RawRoutedMessage,
@@ -197,9 +197,8 @@ pub(crate) struct NetworkState {
     // total memory usage.
     pub incoming_message_semaphores: IncomingMessageSemaphores,
 
-    /// Caps total bytes sitting in outgoing queues across all connections.
-    /// Permits are acquired when frames are enqueued and released as frames
-    /// drain to the socket.
+    /// Limits outgoing bytes independently for each class of connections.
+    /// Frames hold permits until they drain to the socket.
     pub(crate) outgoing_queue_limiter: OutgoingQueueLimiter,
 
     /// Whitelisted nodes, which are allowed to connect even if the connection limit has been
@@ -1207,6 +1206,7 @@ impl NetworkState {
         msg: PeerMessage,
         was_requested: bool,
         recv_permit: RecvMessagePermit,
+        semaphore_kind: MessageSemaphoreKind,
     ) -> Result<Option<PeerMessage>, ReasonForBan> {
         Ok(match msg {
             PeerMessage::Routed(msg) => {
@@ -1321,8 +1321,9 @@ impl NetworkState {
             PeerMessage::EpochSyncRequest => {
                 // Get a memory permit for the response before handling the request.
                 // We use an estimated size, later the permit will be reduced to the actual size.
-                if let Some(response_permit) =
-                    self.outgoing_queue_limiter.try_acquire(EPOCH_SYNC_RESPONSE_BYTES)
+                if let Some(response_permit) = self
+                    .outgoing_queue_limiter
+                    .try_acquire(semaphore_kind, EPOCH_SYNC_RESPONSE_BYTES)
                 {
                     self.client.send(EpochSyncRequestMessage {
                         from_peer: peer_id,

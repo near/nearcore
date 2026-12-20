@@ -169,10 +169,11 @@ pub(crate) static INCOMING_SEMAPHORE_AVAILABLE_PERMITS: LazyLock<IntGaugeVec> = 
         .unwrap()
     },
 );
-pub(crate) static OUTGOING_QUEUE_AVAILABLE_PERMITS: LazyLock<IntGauge> = LazyLock::new(|| {
-    try_create_int_gauge(
+pub(crate) static OUTGOING_QUEUE_AVAILABLE_PERMITS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    try_create_int_gauge_vec(
         "near_peer_outgoing_queue_available_permits",
-        "Number of permits (bytes) remaining in the semaphore which limits the total size of messages in the outgoing queues",
+        "Number of permits (bytes) remaining in each outgoing queue semaphore",
+        &["semaphore"],
     )
     .unwrap()
 });

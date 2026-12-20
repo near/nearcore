@@ -1,8 +1,10 @@
+use super::hold_other_outgoing_permits;
 use crate::broadcast;
 use crate::client::{
     StatePartOrHeader, StateRequestHeader, StateRequestPart, StateRequestResponse,
     StateRequestUpdate, StateRequestUpdateMessage,
 };
+use crate::concurrency::MessageSemaphoreKind::Untrusted;
 use crate::config::{NetworkConfig, SocketOptions};
 use crate::network_protocol::testonly as data;
 use crate::network_protocol::{
@@ -345,6 +347,8 @@ async fn requests_answered_over_tier3_with_encoding(encoding: Encoding) {
     let clock = clock.clock();
 
     let pm = start_pm(&clock, &chain, rng).await;
+    // Both the response reservation and the frames must use untrusted permits.
+    let _held = hold_other_outgoing_permits(&pm, Untrusted).await;
     let (_, mut stream) = connect_requester(&pm, &chain, &clock, rng, encoding).await;
 
     let shard_id = ShardId::new(0);
