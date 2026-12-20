@@ -482,6 +482,10 @@ async fn message_needs_limiter_permits_without_outgoing_connection_allowance() {
     assert!(pm0.tcp.tier2.send_message(pm1.cfg.node_id(), dropped_message));
     let delivered_request = PeersRequest { max_peers: Some(2), max_direct_peers: None };
     let delivered_message = Arc::new(PeerMessage::PeersRequest(delivered_request.clone()));
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        let delivered_message_bytes = delivered_message.serialize_with_encoding(encoding).len();
+        assert!(delivered_message_bytes <= delivered_request_reserved_bytes);
+    }
     // A message with a reserved permit of its semaphore needs no other permits.
     assert!(pm0.tcp.tier2.send_message_with_permit(
         pm1.cfg.node_id(),

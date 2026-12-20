@@ -226,9 +226,9 @@ pub struct Config {
     /// If unset, defaults to `DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incoming_connection_allowance_bytes: Option<usize>,
-    /// Size of the allowance for outgoing messages of a single connection. Outgoing messages
-    /// which fit in the allowance of their connection can be sent when the semaphore which
-    /// limits the total size of the outgoing messages has no permits left.
+    /// Size of the allowance for outgoing messages of a single connection. An outgoing message
+    /// uses the allowance of its connection first, so a message which fits in it can be sent
+    /// when the outgoing queue of the group of its connection has no space left.
     /// If unset, defaults to `DEFAULT_OUTGOING_CONNECTION_ALLOWANCE_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing_connection_allowance_bytes: Option<usize>,

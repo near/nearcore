@@ -498,7 +498,7 @@ impl PeerActor {
                 bytes_len,
                 peer = %self.peer_info,
                 semaphore = kind.metric_label(),
-                "dropping outgoing message: outgoing queue limit reached and no room in connection allowance",
+                "dropping outgoing message: outgoing queue limit reached",
             );
             return;
         };

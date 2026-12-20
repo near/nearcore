@@ -347,8 +347,9 @@ pub struct NetworkConfig {
     /// be received when the incoming semaphores have no permits left.
     pub incoming_connection_allowance_bytes: usize,
     /// Size of the allowance for outgoing messages of a single connection.
-    /// Outgoing messages which fit in the allowance of their connection can
-    /// be sent when the outgoing queue limiter has no permits left.
+    /// An outgoing message uses the allowance of its connection first, so a
+    /// message which fits in it can be sent when the outgoing queue of its
+    /// connection class has no capacity left.
     pub outgoing_connection_allowance_bytes: usize,
     /// Controls the transition from protobuf to borsh serialization.
     pub transition: NetworkTransitionConfig,
