@@ -197,8 +197,9 @@ pub(crate) struct NetworkState {
     // total memory usage.
     pub incoming_message_semaphores: IncomingMessageSemaphores,
 
-    /// Limits outgoing bytes independently for each class of connections.
-    /// Frames hold permits until they drain to the socket.
+    /// Limits outgoing bytes independently for each class of connections,
+    /// except for the frames which take their permits from the allowance of
+    /// their connection. Frames hold permits until they drain to the socket.
     pub(crate) outgoing_queue_limiter: OutgoingQueueLimiter,
 
     /// Whitelisted nodes, which are allowed to connect even if the connection limit has been

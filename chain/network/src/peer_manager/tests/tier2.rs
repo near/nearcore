@@ -1,8 +1,10 @@
 use super::hold_other_outgoing_permits;
 use crate::broadcast;
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::MessageSemaphoreKind::{TrustedOutbound, Untrusted};
-use crate::network_protocol::PeerMessage;
+use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::network_protocol::testonly::{self as data, Chain};
+use crate::network_protocol::{Encoding, PeerMessage, PeersRequest, PeersResponse};
 use crate::peer_manager::connection_store::STORED_CONNECTIONS_MIN_DURATION;
 use crate::peer_manager::network_state::RECONNECT_ATTEMPT_INTERVAL;
 use crate::peer_manager::peer_manager_actor::Event;
@@ -28,10 +30,14 @@ async fn tier2_outgoing_permits_follow_connection_direction() {
     let rng = &mut make_rng(921853233);
     let clock = FakeClock::default();
     let chain = Arc::new(Chain::make(&clock, rng, 10));
-    let dialer =
-        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
-    let listener =
-        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    // The connection has no allowance, so every message needs permits of an
+    // outgoing semaphore.
+    let mut dialer_cfg = chain.make_config(rng);
+    dialer_cfg.outgoing_connection_allowance_bytes = 0;
+    let mut listener_cfg = chain.make_config(rng);
+    listener_cfg.outgoing_connection_allowance_bytes = 0;
+    let dialer = start_pm(clock.clock(), TestDB::new(), dialer_cfg, chain.clone()).await;
+    let listener = start_pm(clock.clock(), TestDB::new(), listener_cfg, chain.clone()).await;
     let _dialer_permits = hold_other_outgoing_permits(&dialer, TrustedOutbound).await;
     let _listener_permits = hold_other_outgoing_permits(&listener, Untrusted).await;
 
@@ -337,4 +343,164 @@ async fn test_reconnect_after_restart_outbound_side_multi() {
     pm0.wait_for_direct_connection(id2.clone()).await;
     pm0.wait_for_direct_connection(id3.clone()).await;
     pm0.wait_for_direct_connection(id4.clone()).await;
+}
+
+async fn wait_for_all_outgoing_queue_limiter_permits(pm: &ActorHandler) -> Vec<OutgoingPermit> {
+    let limiter_capacity_bytes = pm.cfg.outgoing_queue_limiter_capacity_bytes;
+    pm.with_state(move |s| async move {
+        let mut all_permits = vec![];
+        for kind in MessageSemaphoreKind::ALL {
+            let limiter = &s.outgoing_queue_limiter;
+            all_permits.push(limiter.acquire_for_test(kind, limiter_capacity_bytes).await);
+        }
+        all_permits
+    })
+    .await
+}
+
+#[tokio::test]
+async fn message_within_outgoing_connection_allowance_is_sent_without_limiter_permits() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+
+    let pm0 = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let pm1 = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    pm0.connect_to(&pm1.peer_info(), tcp::Tier::T2).await;
+
+    tracing::info!(target:"test", "take all the permits of the outgoing queue limiter of pm0");
+    let _all_limiter_permits = wait_for_all_outgoing_queue_limiter_permits(&pm0).await;
+
+    tracing::info!(target:"test", "pm0 sends a request which fits in the allowance");
+    let mut events = pm1.events.from_now();
+    // pm0 sends no other request with this `max_peers`.
+    let request = PeersRequest { max_peers: Some(1), max_direct_peers: None };
+    let message = Arc::new(PeerMessage::PeersRequest(request.clone()));
+    assert!(pm0.tcp.tier2.send_message(pm1.cfg.node_id(), message));
+    events
+        .recv_until(|ev| match ev {
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersRequest(got)) => {
+                (got == request).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn message_larger_than_outgoing_connection_allowance_needs_limiter_permits() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+
+    let outgoing_connection_allowance_bytes = 128;
+    let mut cfg = chain.make_config(rng);
+    cfg.outgoing_connection_allowance_bytes = outgoing_connection_allowance_bytes;
+    let pm0 = start_pm(clock.clock(), TestDB::new(), cfg, chain.clone()).await;
+    let pm1 = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    pm0.connect_to(&pm1.peer_info(), tcp::Tier::T2).await;
+
+    tracing::info!(target:"test", "take all the permits of the outgoing queue limiter of pm0");
+    let _all_limiter_permits = wait_for_all_outgoing_queue_limiter_permits(&pm0).await;
+
+    tracing::info!(target:"test", "pm0 drops a response which is larger than the allowance");
+    let mut events = pm1.events.from_now();
+    let num_peers = 10;
+    let peers: Vec<_> = (0..num_peers).map(|_| data::make_peer_info(rng)).collect();
+    let dropped_response = PeersResponse { peers, direct_peers: vec![] };
+    let dropped_message = Arc::new(PeerMessage::PeersResponse(dropped_response.clone()));
+    // pm0 sends no other request with this `max_peers`.
+    let delivered_request = PeersRequest { max_peers: Some(1), max_direct_peers: None };
+    let delivered_message = Arc::new(PeerMessage::PeersRequest(delivered_request.clone()));
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        let dropped_message_bytes = dropped_message.serialize_with_encoding(encoding).len();
+        assert!(dropped_message_bytes > outgoing_connection_allowance_bytes);
+        let delivered_message_bytes = delivered_message.serialize_with_encoding(encoding).len();
+        assert!(delivered_message_bytes <= outgoing_connection_allowance_bytes);
+    }
+    assert!(pm0.tcp.tier2.send_message(pm1.cfg.node_id(), dropped_message));
+    assert!(pm0.tcp.tier2.send_message(pm1.cfg.node_id(), delivered_message));
+    // pm1 handles both kinds of message in the order in which pm0 sent them,
+    // so it would handle the dropped response before the delivered request.
+    events
+        .recv_until(|ev| match ev {
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersResponse(got)) => {
+                assert_ne!(got, dropped_response);
+                None
+            }
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersRequest(got)) => {
+                (got == delivered_request).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn message_needs_limiter_permits_without_outgoing_connection_allowance() {
+    init_test_logger();
+    let mut rng = make_rng(921853233);
+    let rng = &mut rng;
+    let mut clock = time::FakeClock::default();
+    let chain = Arc::new(data::Chain::make(&mut clock, rng, 10));
+
+    let mut cfg = chain.make_config(rng);
+    cfg.outgoing_connection_allowance_bytes = 0;
+    let pm0 = start_pm(clock.clock(), TestDB::new(), cfg, chain.clone()).await;
+    let pm1 = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    pm0.connect_to(&pm1.peer_info(), tcp::Tier::T2).await;
+
+    tracing::info!(target:"test", "take all the permits of the outgoing queue limiter of pm0");
+    // pm0 dialed the connection, so its messages use the trusted outbound semaphore.
+    let limiter_capacity_bytes = pm0.cfg.outgoing_queue_limiter_capacity_bytes;
+    let delivered_request_reserved_bytes = 128;
+    let (delivered_request_permit, _rest_of_limiter_permits) = pm0
+        .with_state(move |s| async move {
+            let limiter = &s.outgoing_queue_limiter;
+            let reserved =
+                limiter.acquire_for_test(TrustedOutbound, delivered_request_reserved_bytes).await;
+            let mut rest = vec![];
+            for kind in MessageSemaphoreKind::ALL {
+                let reserved_bytes =
+                    if kind == TrustedOutbound { delivered_request_reserved_bytes } else { 0 };
+                let rest_of_semaphore_bytes = limiter_capacity_bytes - reserved_bytes;
+                rest.push(limiter.acquire_for_test(kind, rest_of_semaphore_bytes).await);
+            }
+            (reserved, rest)
+        })
+        .await;
+
+    tracing::info!(target:"test", "pm0 drops a request because it has no allowance");
+    let mut events = pm1.events.from_now();
+    // pm0 sends no other request with this `max_peers`.
+    let dropped_request = PeersRequest { max_peers: Some(1), max_direct_peers: None };
+    let dropped_message = Arc::new(PeerMessage::PeersRequest(dropped_request.clone()));
+    assert!(pm0.tcp.tier2.send_message(pm1.cfg.node_id(), dropped_message));
+    let delivered_request = PeersRequest { max_peers: Some(2), max_direct_peers: None };
+    let delivered_message = Arc::new(PeerMessage::PeersRequest(delivered_request.clone()));
+    for encoding in [Encoding::Proto, Encoding::Borsh] {
+        let delivered_message_bytes = delivered_message.serialize_with_encoding(encoding).len();
+        assert!(delivered_message_bytes <= delivered_request_reserved_bytes);
+    }
+    // A message with a reserved permit of its semaphore needs no other permits.
+    assert!(pm0.tcp.tier2.send_message_with_permit(
+        pm1.cfg.node_id(),
+        delivered_message,
+        Some(delivered_request_permit),
+    ));
+    // pm1 handles the requests in the order in which pm0 sent them, so it
+    // would handle the dropped request before the delivered one.
+    events
+        .recv_until(|ev| match ev {
+            Event::MessageProcessed(tcp::Tier::T2, PeerMessage::PeersRequest(got)) => {
+                assert_ne!(got, dropped_request);
+                (got == delivered_request).then_some(())
+            }
+            _ => None,
+        })
+        .await;
 }

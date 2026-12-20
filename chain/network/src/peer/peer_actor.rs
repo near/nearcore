@@ -52,6 +52,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::sync::Semaphore;
 use tracing::Instrument as _;
 
 /// How often to request peers from active peers.
@@ -166,6 +167,9 @@ pub(crate) struct PeerActor {
 
     /// Framed wrapper to send messages through the TCP connection.
     framed: stream::FramedStream,
+    /// Allowance of the connection for outgoing messages, with as many permits
+    /// as `NetworkConfig::outgoing_connection_allowance_bytes`.
+    outgoing_connection_allowance: Arc<Semaphore>,
     /// Encoding of the messages exchanged with the peer.
     /// `None` until the first message from the peer is successfully decoded.
     encoding: Option<Encoding>,
@@ -354,6 +358,10 @@ impl PeerActor {
             network_state.config.transition.connection_encodings(),
             network_state.config.max_write_buffer_capacity_bytes,
         );
+        let outgoing_connection_allowance_bytes =
+            network_state.config.outgoing_connection_allowance_bytes;
+        let outgoing_connection_allowance =
+            Arc::new(Semaphore::new(outgoing_connection_allowance_bytes));
         let actor = Self {
             closing_reason: None,
             clock,
@@ -367,6 +375,7 @@ impl PeerActor {
             },
             peer_status: PeerStatus::Connecting(send, connecting_status),
             framed,
+            outgoing_connection_allowance,
             encoding: None,
             tracker: Default::default(),
             stats,
@@ -467,11 +476,21 @@ impl PeerActor {
         }
         let bytes_len = frames.len();
         let kind = self.framed.semaphore_kind();
-        let Some(permit) = self.network_state.outgoing_queue_limiter.try_acquire_for_frame(
-            kind,
-            bytes_len,
-            reserved_permit,
-        ) else {
+        // A message without a reserved permit takes its permits from the allowance of the
+        // connection if the allowance has room.
+        let allowance_permit = if reserved_permit.is_none() {
+            OutgoingPermit::try_acquire_from_connection_allowance(
+                &self.outgoing_connection_allowance,
+                bytes_len,
+            )
+        } else {
+            None
+        };
+        let outgoing_queue_limiter = &self.network_state.outgoing_queue_limiter;
+        let permit = allowance_permit.or_else(|| {
+            outgoing_queue_limiter.try_acquire_for_frame(kind, bytes_len, reserved_permit)
+        });
+        let Some(permit) = permit else {
             metrics::MessageDropped::OutgoingQueueLimitExceeded.inc_msg_type(msg.msg_variant());
             tracing::warn!(
                 target: "network",
