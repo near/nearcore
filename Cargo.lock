@@ -4371,7 +4371,6 @@ dependencies = [
  "near-primitives",
  "near-store",
  "nearcore",
- "parking_lot 0.12.1",
  "tokio",
  "tracing",
 ]

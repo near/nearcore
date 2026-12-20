@@ -41,8 +41,6 @@ use near_client::{
 use near_epoch_manager::EpochManager;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
-#[cfg(feature = "json_rpc")]
-use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_network::PeerManagerActor;
 use near_network::types::PeerManagerAdapter;
 use near_primitives::genesis::GenesisId;
@@ -54,8 +52,6 @@ use near_store::genesis::initialize_sharded_genesis_state;
 use near_store::metrics::spawn_db_metrics_loop;
 use near_store::{NodeStorage, Store, StoreOpenerError};
 use near_telemetry::TelemetryActor;
-#[cfg(feature = "json_rpc")]
-use parking_lot::RwLock;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -839,12 +835,6 @@ pub async fn start_with_config_and_synchronization_impl(
     network_adapter.bind(network_actor.clone());
     #[cfg(feature = "json_rpc")]
     if let Some(rpc_config) = config.rpc_config {
-        let sharded_rpc_pool = Arc::new(RwLock::new(ShardedRpcPool::new(
-            rpc_config.sharded_rpc.clone(),
-            rpc_config.addr.port(),
-            rpc_shard_tracker,
-            maybe_split_store.chain_store(),
-        )));
         let entity_debug_handler = EntityDebugHandlerImpl {
             epoch_manager: view_epoch_manager,
             runtime: view_runtime,
@@ -863,7 +853,8 @@ pub async fn start_with_config_and_synchronization_impl(
             _gc_actor.into_multi_sender(),
             config.config.adversarial_mode,
             Arc::new(entity_debug_handler),
-            sharded_rpc_pool,
+            rpc_shard_tracker,
+            maybe_split_store.chain_store(),
             actor_system.new_future_spawner("jsonrpc").as_ref(),
         )
         .await;

@@ -16,7 +16,6 @@ use near_client_primitives::types::{
 use near_client_primitives::types::{SandboxMessage, SandboxResponse};
 use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManager, EpochManagerAdapter};
-use near_jsonrpc::sharded_rpc::ShardedRpcPool;
 use near_jsonrpc::start_http;
 use near_jsonrpc_primitives::types::entity_debug::DummyEntityDebugHandler;
 use near_network::client::{ProcessTxRequest, ProcessTxResponse};
@@ -32,7 +31,6 @@ use near_store::get_genesis_state_roots;
 use near_store::{DBCol, Mode, NodeStorage, Store};
 use nearcore::config::load_config;
 use nearcore::{NearConfig, NightshadeRuntime, NightshadeRuntimeExt};
-use parking_lot::RwLock;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -312,13 +310,6 @@ pub(crate) fn serve_store_while(
         started_at: Clock::real().now_utc(),
     });
 
-    let sharded_rpc_pool = Arc::new(RwLock::new(ShardedRpcPool::new(
-        rpc_config.sharded_rpc.clone(),
-        rpc_config.addr.port(),
-        shard_tracker,
-        store.chain_store(),
-    )));
-
     runtime.block_on(async {
         start_http(
             Clock::real(),
@@ -332,7 +323,8 @@ pub(crate) fn serve_store_while(
             noop().into_multi_sender(),
             AdversarialMode::None,
             Arc::new(DummyEntityDebugHandler {}),
-            sharded_rpc_pool,
+            shard_tracker,
+            store.chain_store(),
             actor_system.new_future_spawner("jsonrpc").as_ref(),
         )
         .await;

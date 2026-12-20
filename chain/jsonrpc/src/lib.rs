@@ -39,6 +39,7 @@ use near_client_primitives::types::{
     GetReceiptError, GetReceiptToTxError, GetSplitStorageInfo, GetSplitStorageInfoError,
     GetStateChangesError, GetValidatorInfoError, NetworkInfoResponse, StatusError,
 };
+use near_epoch_manager::shard_tracker::ShardTracker;
 pub use near_jsonrpc_client_internal as client;
 use near_jsonrpc_client_internal::SHARDED_RPC_COORDINATOR_HEADER;
 pub use near_jsonrpc_primitives as primitives;
@@ -108,6 +109,7 @@ use near_primitives::views::{
     SplitStorageInfoView, StateChangeKindView, StateChangesKindsView, StateChangesRequestView,
     StateChangesView, TxExecutionStatus,
 };
+use near_store::adapter::chain_store::ChainStoreAdapter;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use sharded_rpc::{
@@ -121,6 +123,7 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -3245,6 +3248,13 @@ pub fn create_jsonrpc_app(
         .with_state(handler)
 }
 
+async fn bind_rpc_listener(addr: ListenerAddr) -> (TcpListener, SocketAddr) {
+    let listener = TcpListener::bind(*addr).await.unwrap();
+    // Config files can specify port 0. Use the assigned port for self-connection detection.
+    let bound_addr = listener.local_addr().unwrap();
+    (listener, bound_addr)
+}
+
 /// Starts HTTP server(s) listening for RPC requests.
 ///
 /// Starts an HTTP server which handles JSON RPC calls as well as states
@@ -3255,7 +3265,7 @@ pub fn create_jsonrpc_app(
 /// Starts HTTP server(s) listening for RPC requests using the provided future spawner.
 pub async fn start_http(
     clock: Clock,
-    config: RpcConfig,
+    mut config: RpcConfig,
     genesis_config: GenesisConfig,
     client_sender: ClientSenderForRpc,
     view_client_sender: ViewClientSenderForRpc,
@@ -3265,15 +3275,22 @@ pub async fn start_http(
     gc_sender: GCSenderForRpc,
     adversarial_mode: AdversarialMode,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
-    pool: Arc<RwLock<ShardedRpcPool>>,
+    shard_tracker: ShardTracker,
+    chain_store: ChainStoreAdapter,
     future_spawner: &dyn FutureSpawner,
 ) {
-    let addr = config.addr;
-    let prometheus_addr = config.prometheus_addr.clone().filter(|it| it != &addr.to_string());
+    let prometheus_addr =
+        config.prometheus_addr.clone().filter(|it| it != &config.addr.to_string());
     let cors_allowed_origins = config.cors_allowed_origins.clone();
+    let (listener, addr) = bind_rpc_listener(config.addr).await;
     tracing::info!(target: "network", %addr, "starting http server");
 
-    // Create the axum app using the extracted function
+    let pool = Arc::new(RwLock::new(ShardedRpcPool::new(
+        config.sharded_rpc.take(),
+        addr.port(),
+        shard_tracker,
+        chain_store,
+    )));
     let app = create_jsonrpc_app(
         clock,
         config,
@@ -3289,11 +3306,6 @@ pub async fn start_http(
         pool,
     );
 
-    // Bind to socket here, so callers can be sure they can connect once this function returns.
-    // Otherwise, the future_spawner may schedule the server start later, and clients may fail
-    // to connect especially in tests.
-    let socket_addr: SocketAddr = addr.to_string().parse().unwrap();
-    let listener = tokio::net::TcpListener::bind(&socket_addr).await.unwrap();
     // Start main server
     future_spawner.spawn("JSON RPC", async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -3313,7 +3325,7 @@ pub async fn start_http(
         // Otherwise, the future_spawner may schedule the server start later, and clients may fail
         // to connect especially in tests.
         let socket_addr: SocketAddr = prometheus_addr.parse().unwrap();
-        let listener = tokio::net::TcpListener::bind(&socket_addr).await.unwrap();
+        let listener = TcpListener::bind(socket_addr).await.unwrap();
         // Start Prometheus server
         future_spawner.spawn("Prometheus Metrics", async move {
             if let Err(e) = axum::serve(listener, prometheus_app).await {
@@ -3338,7 +3350,7 @@ pub async fn start_http_for_readonly_debug_querying(
         .with_state(entity_debug_handler)
         .layer(get_cors(&["*".to_string()]));
 
-    let listener = tokio::net::TcpListener::bind(*addr).await?;
+    let listener = TcpListener::bind(*addr).await?;
     axum::serve(listener, app).await
 }
 

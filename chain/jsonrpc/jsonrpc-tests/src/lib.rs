@@ -294,10 +294,13 @@ pub fn create_test_setup_with_accounts_and_validity(
         noop().into_multi_sender(),
     );
 
-    // 9. Create Axum Router
+    // 9. Bind the test server before creating the router.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
     let rpc_config = RpcConfig {
-        addr: tcp::ListenerAddr::reserve_for_test(), // Reserve a test address (won't be used)
-        prometheus_addr: None,                       // No prometheus needed for testing
+        addr: tcp::ListenerAddr::new(addr),
+        prometheus_addr: None,
         cors_allowed_origins: vec!["*".to_string()],
         polling_config: Default::default(),
         limits_config: Default::default(),
@@ -309,7 +312,7 @@ pub fn create_test_setup_with_accounts_and_validity(
 
     let pool = Arc::new(RwLock::new(ShardedRpcPool::new(
         rpc_config.sharded_rpc.clone(),
-        rpc_config.addr.port(),
+        addr.port(),
         shard_tracker,
         chain_store,
     )));
@@ -330,9 +333,7 @@ pub fn create_test_setup_with_accounts_and_validity(
     );
 
     // 10. Serve the app on a free local port
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let server_addr = format!("http://{}", listener.local_addr().unwrap());
+    let server_addr = format!("http://{addr}");
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     let server_app = app.clone();
     let server_task = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap() });

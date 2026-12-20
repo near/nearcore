@@ -112,7 +112,7 @@ impl ShardedRpcPool {
     /// When config is provided, HTTP clients are created for each configured node.
     /// When config is None, the pool starts with no remote nodes.
     /// Any configured node whose address resolves to a local IP and uses this
-    /// node's RPC port `rpc_port` is detected as a self-connection and excluded
+    /// node's bound RPC port `rpc_port` is detected as a self-connection and excluded
     /// from the remote pool. Other nodes on the same host, which listen on other
     /// ports, stay in the pool.
     pub fn new(
@@ -506,6 +506,14 @@ mod tests {
         assert!(is_self_address("http://127.0.0.1:3030", 3030));
         assert!(is_self_address("http://[::1]:3030", 3030));
         assert!(is_self_address("http://127.0.0.1", 80));
+    }
+
+    #[tokio::test]
+    async fn test_is_self_address_ephemeral_port() {
+        let configured = serde_json::from_str(r#""127.0.0.1:0""#).unwrap();
+        let (listener, addr) = crate::bind_rpc_listener(configured).await;
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        assert!(is_self_address(&url, addr.port()));
     }
 
     #[test]
