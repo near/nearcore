@@ -46,7 +46,12 @@ impl PeerHandle {
     pub async fn send(&self, message: PeerMessage) {
         self.actor
             .send_async(
-                SendMessage { message: Arc::new(message), reserved_permit: None }.span_wrap(),
+                SendMessage {
+                    message: Arc::new(message),
+                    reserved_permit: None,
+                    forwarded_from: None,
+                }
+                .span_wrap(),
             )
             .await
             .unwrap();
