@@ -34,7 +34,7 @@ pub const DEFAULT_ROUTING_GRAPH_MAX_EDGES_PER_SOURCE: usize = 50_000;
 pub const DEFAULT_ROUTING_GRAPH_MAX_PEERS: usize = 100_000;
 pub const DEFAULT_ROUTING_GRAPH_MAX_EDGES: usize = 1_000_000;
 
-/// Default size of the semaphore which limits the total size of the outgoing messages.
+/// Default outgoing queue capacity per connection class (9 GiB across all three).
 pub const DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES: usize = 3 * GIB as usize;
 /// Default maximum capacity of the write buffer of a single connection.
 pub const DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES: usize = 700 * MIB as usize;
@@ -333,7 +333,7 @@ pub struct NetworkConfig {
     pub routing_graph_max_peers: usize,
     /// Maximum total number of edges stored in the routing graph.
     pub routing_graph_max_edges: usize,
-    /// Size of the semaphore which limits the total size of the outgoing messages.
+    /// Outgoing queue capacity for each of the three connection classes.
     pub outgoing_queue_limiter_capacity_bytes: usize,
     /// Maximum capacity of the write buffer of a single connection.
     pub max_write_buffer_capacity_bytes: usize,

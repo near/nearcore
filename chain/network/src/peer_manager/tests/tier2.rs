@@ -1,5 +1,8 @@
+use super::hold_other_outgoing_permits;
 use crate::broadcast;
-use crate::network_protocol::testonly as data;
+use crate::concurrency::MessageSemaphoreKind::{TrustedOutbound, Untrusted};
+use crate::network_protocol::PeerMessage;
+use crate::network_protocol::testonly::{self as data, Chain};
 use crate::peer_manager::connection_store::STORED_CONNECTIONS_MIN_DURATION;
 use crate::peer_manager::network_state::RECONNECT_ATTEMPT_INTERVAL;
 use crate::peer_manager::peer_manager_actor::Event;
@@ -7,13 +10,54 @@ use crate::peer_manager::peer_manager_actor::POLL_CONNECTION_STORE_INTERVAL;
 use crate::peer_manager::testonly::ActorHandler;
 use crate::peer_manager::testonly::start as start_pm;
 use crate::tcp;
+use crate::tcp::Tier::T2;
 use crate::testonly::AsSet;
 use crate::testonly::make_rng;
-use near_async::time;
+use near_async::time::{self, FakeClock};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::network::PeerId;
 use near_store::db::TestDB;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::test as tokio_test;
+use tokio::time::timeout;
+
+/// The two ends of the same TIER2 connection have different outgoing budgets.
+#[tokio_test]
+async fn tier2_outgoing_permits_follow_connection_direction() {
+    let rng = &mut make_rng(921853233);
+    let clock = FakeClock::default();
+    let chain = Arc::new(Chain::make(&clock, rng, 10));
+    let dialer =
+        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let listener =
+        start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    let _dialer_permits = hold_other_outgoing_permits(&dialer, TrustedOutbound).await;
+    let _listener_permits = hold_other_outgoing_permits(&listener, Untrusted).await;
+
+    let wait = Duration::from_secs(5);
+    timeout(wait, dialer.connect_to(&listener.peer_info(), T2)).await.expect("handshake stalled");
+    for (from, to) in [(&dialer, &listener), (&listener, &dialer)] {
+        let mut events = to.events.from_now();
+        let block = chain.blocks[3].clone();
+        let hash = *block.hash();
+        from.with_state_and_transport(move |_, transport| async move {
+            transport.broadcast_message(Arc::new(PeerMessage::Block(block)));
+        })
+        .await;
+        timeout(
+            wait,
+            events.recv_until(|event| match event {
+                Event::MessageProcessed(T2, PeerMessage::Block(got)) if got.hash() == &hash => {
+                    Some(())
+                }
+                _ => None,
+            }),
+        )
+        .await
+        .expect("block stalled");
+    }
+}
 
 async fn check_recent_outbound_connections(pm: &ActorHandler, want: Vec<PeerId>) {
     let got: Vec<PeerId> = pm

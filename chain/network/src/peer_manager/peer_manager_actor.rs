@@ -2,6 +2,7 @@ use crate::client::{
     ClientSenderForNetwork, SetNetworkInfo, SpiceChunkEndorsementMessage, StateRequestHeader,
     StateRequestPart, StateRequestResponse, StateRequestUpdate, StateRequestUpdateMessage,
 };
+use crate::concurrency::MessageSemaphoreKind;
 use crate::concurrency::outgoing_queue_limiter::OutgoingPermit;
 use crate::config;
 use crate::debug::{DebugStatus, GetDebugStatus};
@@ -1616,10 +1617,10 @@ impl messaging::Handler<Tier3Request> for PeerManagerActor {
         let transport = self.transport.clone();
         self.handle.spawn("handle tier3 request",
             async move {
-                // Get a memory permit for the response before generating it.
+                // State responses always travel over TIER3, even for routed requests.
                 let response_permit = state
                     .outgoing_queue_limiter
-                    .try_acquire(STATE_SYNC_RESPONSE_BYTES);
+                    .try_acquire(MessageSemaphoreKind::Untrusted, STATE_SYNC_RESPONSE_BYTES);
 
                 // Process the request.
                 // Unconditionally produce an ack.

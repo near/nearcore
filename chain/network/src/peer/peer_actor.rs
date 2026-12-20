@@ -466,29 +466,22 @@ impl PeerActor {
             return;
         }
         let bytes_len = frames.len();
-        // Reserve capacity in the global outgoing-queue limiter. Pre-acquired reservations are
-        // shrunk to the actual serialized size; everything else acquires now and drops the message
-        // if there is no headroom.
-        let permit = match reserved_permit {
-            Some(mut p) => {
-                p.shrink_to(bytes_len);
-                p
-            }
-            None => match self.network_state.outgoing_queue_limiter.try_acquire(bytes_len) {
-                Some(p) => p,
-                None => {
-                    metrics::MessageDropped::OutgoingQueueLimitExceeded
-                        .inc_msg_type(msg.msg_variant());
-                    tracing::warn!(
-                        target: "network",
-                        msg_type = msg.msg_variant(),
-                        bytes_len,
-                        peer = %self.peer_info,
-                        "dropping outgoing message: global outgoing-queue limit reached",
-                    );
-                    return;
-                }
-            },
+        let kind = self.framed.semaphore_kind();
+        let Some(permit) = self.network_state.outgoing_queue_limiter.try_acquire_for_frame(
+            kind,
+            bytes_len,
+            reserved_permit,
+        ) else {
+            metrics::MessageDropped::OutgoingQueueLimitExceeded.inc_msg_type(msg.msg_variant());
+            tracing::warn!(
+                target: "network",
+                msg_type = msg.msg_variant(),
+                bytes_len,
+                peer = %self.peer_info,
+                semaphore = kind.metric_label(),
+                "dropping outgoing message: outgoing queue limit reached",
+            );
+            return;
         };
         self.tracker.lock().increment_sent(&self.clock, bytes_len as u64);
         tracing::trace!(target: "network", msg_len = bytes_len);
@@ -1130,13 +1123,21 @@ impl PeerActor {
         let clock = self.clock.clone();
         let network_state = self.network_state.clone();
         let peer_id = conn.peer_info.id.clone();
+        let semaphore_kind = self.framed.semaphore_kind();
 
         let mut handle = self.handle.clone();
         self.handle.spawn(
             "handle message",
             async move {
                 let result = network_state
-                    .handle_peer_message(&clock, peer_id.clone(), msg, was_requested, recv_permit)
+                    .handle_peer_message(
+                        &clock,
+                        peer_id.clone(),
+                        msg,
+                        was_requested,
+                        recv_permit,
+                        semaphore_kind,
+                    )
                     .await;
                 handle.run_later("message handle result", Duration::ZERO, move |act, _| {
                     match result {
