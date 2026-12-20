@@ -40,6 +40,11 @@ pub const DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES: usize = 3 * GIB as usiz
 pub const DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES: usize = 700 * MIB as usize;
 /// Default size of the allowance for incoming messages of a single connection.
 pub const DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES: usize = 5 * MIB as usize;
+/// Default size of the allowance for outgoing messages of a single connection.
+/// The allowances are not part of the outgoing queue limiter, so the outgoing
+/// queues hold at most the capacity of the limiter plus one allowance for
+/// each open connection.
+pub const DEFAULT_OUTGOING_CONNECTION_ALLOWANCE_BYTES: usize = 5 * MIB as usize;
 
 /// Maximum number of PeerAddrs in the ValidatorConfig::endpoints field.
 pub const MAX_PEER_ADDRS: usize = 10;
@@ -341,6 +346,10 @@ pub struct NetworkConfig {
     /// Incoming messages which fit in the allowance of their connection can
     /// be received when the incoming semaphores have no permits left.
     pub incoming_connection_allowance_bytes: usize,
+    /// Size of the allowance for outgoing messages of a single connection.
+    /// Outgoing messages which fit in the allowance of their connection can
+    /// be sent when the outgoing queue limiter has no permits left.
+    pub outgoing_connection_allowance_bytes: usize,
     /// Controls the transition from protobuf to borsh serialization.
     pub transition: NetworkTransitionConfig,
 
@@ -569,6 +578,9 @@ impl NetworkConfig {
             incoming_connection_allowance_bytes: cfg
                 .incoming_connection_allowance_bytes
                 .unwrap_or(DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES),
+            outgoing_connection_allowance_bytes: cfg
+                .outgoing_connection_allowance_bytes
+                .unwrap_or(DEFAULT_OUTGOING_CONNECTION_ALLOWANCE_BYTES),
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(
@@ -659,6 +671,7 @@ impl NetworkConfig {
             outgoing_queue_limiter_capacity_bytes: DEFAULT_OUTGOING_QUEUE_LIMITER_CAPACITY_BYTES,
             max_write_buffer_capacity_bytes: DEFAULT_MAX_WRITE_BUFFER_CAPACITY_BYTES,
             incoming_connection_allowance_bytes: DEFAULT_INCOMING_CONNECTION_ALLOWANCE_BYTES,
+            outgoing_connection_allowance_bytes: DEFAULT_OUTGOING_CONNECTION_ALLOWANCE_BYTES,
             transition: NetworkTransitionConfig::default(),
             #[cfg(test)]
             event_sink: near_async::messaging::IntoSender::into_sender(

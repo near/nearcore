@@ -258,8 +258,14 @@ async fn tier1_messages_use_only_tier1_outgoing_permits() {
     let rng = &mut make_rng(921853233);
     let clock = FakeClock::default();
     let chain = Arc::new(Chain::make(&clock, rng, 10));
-    let a = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
-    let b = start_pm(clock.clock(), TestDB::new(), chain.make_config(rng), chain.clone()).await;
+    // The connections have no allowance, so every message needs permits of
+    // an outgoing semaphore.
+    let mut a_cfg = chain.make_config(rng);
+    a_cfg.outgoing_connection_allowance_bytes = 0;
+    let mut b_cfg = chain.make_config(rng);
+    b_cfg.outgoing_connection_allowance_bytes = 0;
+    let a = start_pm(clock.clock(), TestDB::new(), a_cfg, chain.clone()).await;
+    let b = start_pm(clock.clock(), TestDB::new(), b_cfg, chain.clone()).await;
     let info = make_chain_info(&chain, &[&a.cfg, &b.cfg]);
     a.set_chain_info(info.clone()).await;
     b.set_chain_info(info).await;

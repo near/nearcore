@@ -7,6 +7,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Each connection class has its own outgoing byte limit. Exhausting one
 /// semaphore drops new messages for that class without affecting the others.
+/// Messages which take their permits from the allowance of their connection
+/// don't count towards these limits.
 pub(crate) struct OutgoingQueueLimiter {
     semaphores: EnumMap<MessageSemaphoreKind, Arc<Semaphore>>,
 }
@@ -46,6 +48,18 @@ impl OutgoingQueueLimiter {
         }
         self.try_acquire(kind, bytes)
     }
+
+    /// Test-only. Waits until the semaphore of `kind` has `bytes` worth of permits.
+    #[cfg(test)]
+    pub async fn acquire_for_test(
+        &self,
+        kind: MessageSemaphoreKind,
+        bytes: usize,
+    ) -> OutgoingPermit {
+        let n = u32::try_from(bytes).unwrap();
+        let permit = self.semaphores[kind].clone().acquire_many_owned(n).await.unwrap();
+        OutgoingPermit { permit: Some(permit), kind: Some(kind) }
+    }
 }
 
 fn record_available_permits(kind: MessageSemaphoreKind, semaphore: &Semaphore) {
@@ -54,11 +68,13 @@ fn record_available_permits(kind: MessageSemaphoreKind, semaphore: &Semaphore) {
         .set(semaphore.available_permits() as i64);
 }
 
-/// Memory permit taken from the outgoing messages semaphore.
+/// Memory permit taken from one of the outgoing messages semaphores or from
+/// the allowance of a connection.
 pub struct OutgoingPermit {
     /// Always `Some`, except in `drop`.
     permit: Option<OwnedSemaphorePermit>,
-    /// Only fake permits have no corresponding queue or metric.
+    /// `None` for a permit of a connection allowance and for a fake permit,
+    /// which have no metric.
     kind: Option<MessageSemaphoreKind>,
 }
 
@@ -69,6 +85,17 @@ impl Debug for OutgoingPermit {
 }
 
 impl OutgoingPermit {
+    /// Takes `bytes` worth of permits from `connection_allowance`, if it has
+    /// room. A message larger than the allowance never fits in it.
+    pub(crate) fn try_acquire_from_connection_allowance(
+        connection_allowance: &Arc<Semaphore>,
+        bytes: usize,
+    ) -> Option<Self> {
+        let n = u32::try_from(bytes).ok()?;
+        let permit = connection_allowance.clone().try_acquire_many_owned(n).ok()?;
+        Some(Self { permit: Some(permit), kind: None })
+    }
+
     pub fn bytes(&self) -> usize {
         let Some(permit) = &self.permit else {
             return 0;
@@ -77,7 +104,7 @@ impl OutgoingPermit {
     }
 
     /// Reduce this reservation down to `new_bytes`, releasing the surplus
-    /// back to the limiter. No-op if `new_bytes >= self.bytes()`. Used
+    /// back to the semaphore it came from. No-op if `new_bytes >= self.bytes()`. Used
     /// when a message turns out to be smaller than the upper bound we
     /// reserved.
     pub fn shrink_to(&mut self, new_bytes: usize) {
@@ -172,6 +199,56 @@ mod tests {
         // The untrusted queue is fully reserved, but the fake permit comes
         // from its own semaphore so construction still succeeds.
         let _fake = OutgoingPermit::fake_for_test();
+    }
+
+    #[test]
+    fn message_within_connection_allowance_takes_allowance_permits() {
+        let connection_allowance_bytes = 100;
+        let connection_allowance = Arc::new(Semaphore::new(connection_allowance_bytes));
+        let message_bytes = 60;
+        let permit = OutgoingPermit::try_acquire_from_connection_allowance(
+            &connection_allowance,
+            message_bytes,
+        )
+        .unwrap();
+        assert!(permit.kind.is_none());
+        assert_eq!(permit.bytes(), message_bytes);
+        assert_eq!(
+            connection_allowance.available_permits(),
+            connection_allowance_bytes - message_bytes
+        );
+        // A second message doesn't fit in the rest of the allowance.
+        let second_permit = OutgoingPermit::try_acquire_from_connection_allowance(
+            &connection_allowance,
+            message_bytes,
+        );
+        assert!(second_permit.is_none());
+        drop(permit);
+        assert_eq!(connection_allowance.available_permits(), connection_allowance_bytes);
+    }
+
+    #[test]
+    fn message_larger_than_connection_allowance_takes_no_allowance_permits() {
+        let connection_allowance_bytes = 100;
+        let connection_allowance = Arc::new(Semaphore::new(connection_allowance_bytes));
+        let message_bytes = connection_allowance_bytes + 1;
+        let permit = OutgoingPermit::try_acquire_from_connection_allowance(
+            &connection_allowance,
+            message_bytes,
+        );
+        assert!(permit.is_none());
+        assert_eq!(connection_allowance.available_permits(), connection_allowance_bytes);
+    }
+
+    #[test]
+    fn message_takes_no_permits_from_connection_without_allowance() {
+        let connection_allowance = Arc::new(Semaphore::new(0));
+        let message_bytes = 1;
+        let permit = OutgoingPermit::try_acquire_from_connection_allowance(
+            &connection_allowance,
+            message_bytes,
+        );
+        assert!(permit.is_none());
     }
 
     #[test]
