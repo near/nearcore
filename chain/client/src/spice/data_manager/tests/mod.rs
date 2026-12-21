@@ -64,11 +64,10 @@ fn encoder() -> Arc<ReedSolomonEncoder> {
 
 /// The id every item test collects under: receipts of shard 0 bound for shard 1.
 fn item_id() -> CodedId {
-    CodedId::ReceiptProof(ReceiptProofId::new(
-        CryptoHash::default(),
-        ShardId::new(0),
-        ShardId::new(1),
-    ))
+    CodedId::ReceiptProof(ReceiptProofId {
+        source: SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) },
+        to_shard: ShardId::new(1),
+    })
 }
 
 fn receipt_data(from_shard: u64, to_shard: u64) -> SpiceData {
@@ -322,7 +321,10 @@ fn ordinals(ordinals: &[u64]) -> BTreeSet<u64> {
 }
 
 fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> CodedId {
-    CodedId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
+    CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(from_shard) },
+        ShardId::new(to_shard),
+    )
 }
 
 /// Encodes `data` into wire parts under its commitment.

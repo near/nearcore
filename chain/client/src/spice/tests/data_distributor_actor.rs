@@ -1910,8 +1910,7 @@ fn test_waiting_on_receipts_without_final_execution_head_on_start() {
 
     for block_hash in &blocks {
         assert!(actor.is_tracking(&CodedId::receipt_proof(
-            *block_hash,
-            from_shard_id,
+            SpiceChunkId { block_hash: *block_hash, shard_id: from_shard_id },
             to_shard_id
         )));
     }
@@ -1940,8 +1939,9 @@ fn test_waiting_on_receipts_from_forks_on_start() {
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
 
-    let id_at =
-        |block_hash: CryptoHash| CodedId::receipt_proof(block_hash, from_shard_id, to_shard_id);
+    let id_at = |block_hash: CryptoHash| {
+        CodedId::receipt_proof(SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard_id)
+    };
     for block_hash in [*next_block.hash(), *next_next_block.hash(), *fork_block.hash()] {
         assert!(actor.is_tracking(&id_at(block_hash)));
     }
@@ -1970,7 +1970,10 @@ fn test_a_proof_certified_before_a_restart_is_pulled_after_it() {
     fake_runner.run_queued_actions(&mut actor);
     actor.handle(ProcessedBlock { block_hash: *later_block.hash() });
 
-    let data_id = coded_wire_id(&CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id));
+    let data_id = coded_wire_id(&CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+        to_shard_id,
+    ));
     let requested = requested_receipt_proofs(&mut outgoing_rc);
     let producers = chain
         .epoch_manager
@@ -2012,7 +2015,10 @@ fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once(
     let mut fake_runner = FakeDelayedActionRunner::default();
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
-    let id = CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let id = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+        to_shard_id,
+    );
     assert!(!actor.is_tracking(&id));
 
     let source = SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id };
@@ -2095,8 +2101,7 @@ fn test_not_waiting_on_receipts_we_produce_on_start() {
     fake_runner.run_queued_actions(&mut actor);
 
     assert!(!actor.is_tracking(&CodedId::receipt_proof(
-        *next_block.hash(),
-        from_shard_id,
+        SpiceChunkId { block_hash: *next_block.hash(), shard_id: from_shard_id },
         to_shard_id
     )));
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
@@ -3133,8 +3138,12 @@ fn test_fork_data_below_the_final_head_is_dropped() {
     produce_block_certifying_uncertified_chunks(&mut chain, &fork_block);
     let uncertified_fork_block = produce_block(&mut chain, &block);
     save_final_execution_head(&chain, &block);
-    let proof_id =
-        |block: &Block| CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let proof_id = |block: &Block| {
+        CodedId::receipt_proof(
+            SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+            to_shard_id,
+        )
+    };
     // The blocks whose witnesses and whose receipt proofs were requested, in that order.
     let requested_blocks = |outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>| {
         let mut witness_blocks = HashSet::new();

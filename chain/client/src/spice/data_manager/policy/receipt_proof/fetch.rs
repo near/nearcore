@@ -57,11 +57,10 @@ pub(crate) fn needed_items(
     let mut ids = Vec::with_capacity(sources.len() * destinations.len());
     for from_shard in sources {
         for to_shard in &destinations {
-            ids.push(CodedId::ReceiptProof(ReceiptProofId::new(
-                *block.hash(),
-                from_shard,
-                *to_shard,
-            )));
+            ids.push(CodedId::ReceiptProof(ReceiptProofId {
+                source: SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard },
+                to_shard: *to_shard,
+            }));
         }
     }
     Ok(ids)

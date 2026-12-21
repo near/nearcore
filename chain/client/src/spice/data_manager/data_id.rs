@@ -109,15 +109,9 @@ pub(crate) enum Decoded {
 }
 
 impl ReceiptProofId {
-    pub fn new(block_hash: CryptoHash, from_shard_id: ShardId, to_shard_id: ShardId) -> Self {
-        Self { source: SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard: to_shard_id }
-    }
-
     pub fn from_shard_proof(block_hash: CryptoHash, shard_proof: &ShardProof) -> Self {
-        Self {
-            source: SpiceChunkId { block_hash: block_hash, shard_id: shard_proof.from_shard_id },
-            to_shard: shard_proof.to_shard_id,
-        }
+        let source = SpiceChunkId { block_hash, shard_id: shard_proof.from_shard_id };
+        Self { source, to_shard: shard_proof.to_shard_id }
     }
 }
 

@@ -42,12 +42,8 @@ pub(crate) fn coded_wire_id(id: &CodedId) -> SpiceCodedDataIdentifier {
 }
 
 impl CodedId {
-    pub(crate) fn receipt_proof(
-        block_hash: CryptoHash,
-        from_shard_id: ShardId,
-        to_shard_id: ShardId,
-    ) -> Self {
-        Self::ReceiptProof(ReceiptProofId::new(block_hash, from_shard_id, to_shard_id))
+    pub(crate) fn receipt_proof(source: SpiceChunkId, to_shard: ShardId) -> Self {
+        Self::ReceiptProof(ReceiptProofId { source, to_shard })
     }
 }
 
