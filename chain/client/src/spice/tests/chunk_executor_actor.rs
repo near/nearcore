@@ -1589,8 +1589,12 @@ fn test_witness_is_saved() {
     actor.handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
     assert!(block_executed(&actor, &block));
 
-    let witness = actor.chain.chain_store().chunk_store().get_witness(block.hash(), shard_id);
-    assert!(witness.is_some());
+    let chunk_store = actor.chain.chain_store().chunk_store();
+    let witness = chunk_store.get_witness(block.hash(), shard_id).expect("witness is saved");
+    assert_eq!(
+        chunk_store.get_contract_accesses(block.hash(), shard_id),
+        Some(witness.contract_accesses().iter().cloned().collect()),
+    );
 }
 
 #[spice_only_test]
