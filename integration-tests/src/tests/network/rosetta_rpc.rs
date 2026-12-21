@@ -45,6 +45,11 @@ async fn test_convert_block_changes_to_transactions() {
         &runtime_config,
     )
     .await;
+    near_rosetta_rpc::test::test_block_transactions_are_sorted_by_identifier(
+        &actor_handles.view_client_actor,
+        &runtime_config,
+    )
+    .await;
     near_rosetta_rpc::test::test_query_gas_key_info(&actor_handles.view_client_actor).await;
     actor_system.stop();
 }

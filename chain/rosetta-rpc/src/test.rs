@@ -873,3 +873,49 @@ pub async fn test_execution_status_propagation(
         "ReceiptProcessing tx must have execution_status: Failure"
     );
 }
+
+pub async fn test_block_transactions_are_sorted_by_identifier(
+    view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
+    runtime_config: &RuntimeConfigView,
+) {
+    let account_id: AccountId = "alice.near".parse().unwrap();
+    let receipt_count: u8 = 20;
+    let accounts_changes = (1..=receipt_count)
+        .map(|index| near_primitives::views::StateChangeWithCauseView {
+            cause: near_primitives::views::StateChangeCauseView::ReceiptProcessing {
+                receipt_hash: CryptoHash::hash_bytes(&[index]),
+            },
+            value: near_primitives::views::StateChangeValueView::AccountUpdate {
+                account_id: account_id.clone(),
+                account: AccountView {
+                    amount: Balance::from_near(index.into()),
+                    code_hash: CryptoHash::default(),
+                    locked: Balance::ZERO,
+                    storage_paid_at: 0,
+                    storage_usage: 0,
+                    global_contract_hash: None,
+                    global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
+                },
+            },
+        })
+        .collect();
+
+    let transactions = convert_block_changes_to_transactions(
+        view_client_addr,
+        runtime_config,
+        &CryptoHash::default(),
+        accounts_changes,
+        HashMap::new(),
+        ExecutionToReceipts::empty(),
+        crate::gas_key_utils::GasKeyInfo::empty(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let identifiers: Vec<_> =
+        transactions.into_values().map(|tx| tx.transaction_identifier.hash).collect();
+    assert_eq!(identifiers.len(), usize::from(receipt_count));
+    assert!(identifiers.is_sorted(), "{identifiers:?}");
+}

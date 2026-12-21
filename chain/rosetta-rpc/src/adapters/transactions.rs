@@ -320,7 +320,8 @@ async fn get_predecessor_id_from_receipt_hash(
     Some(receipt_view?.predecessor_id)
 }
 
-type RosettaTransactionsMap = std::collections::HashMap<String, crate::models::Transaction>;
+/// Sorted by identifier so that `/block` returns transactions in a deterministic order.
+type RosettaTransactionsMap = std::collections::BTreeMap<String, crate::models::Transaction>;
 
 pub(crate) struct RosettaTransactions<'a> {
     exec_to_rx: ExecutionToReceipts,
