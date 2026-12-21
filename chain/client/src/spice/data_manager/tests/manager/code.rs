@@ -1464,15 +1464,61 @@ fn producers_of_a_certified_witness_are_not_asked_for_its_code() {
     let needing = chunk(&blocks[0], 0);
     manager.on_block_processed(&blocks[0]);
     manager.deliver(&producers()[1], &id, &witness_accessing(&blocks[0], b"", &[code_hash()]));
+    let _ = manager.send_accesses(accesses_from(&producers()[0], &needing)).unwrap();
     manager
         .manager
         .apply_core_statements(&certifying_block(&blocks[1], std::slice::from_ref(&needing)))
         .unwrap();
     assert!(manager.coded_item(&id).is_done());
 
-    let mut pulls: Vec<_> =
-        code_pulls(manager.need_code(&needing, &[&producers()[0]])).into_iter().collect();
+    let mut pulls: Vec<_> = code_pulls(manager.need_code(&needing, &[])).into_iter().collect();
     pulls.extend(manager.code_pulls_after_timeouts(&needing, 2));
 
     assert_eq!(pulls, vec![(producers()[0].clone(), needing); 3]);
+}
+
+#[spice_only_test]
+fn accesses_for_a_chunk_whose_witness_is_done_are_not_wanted_and_record_no_holder() {
+    let (chain, blocks) = chain_with_blocks(2);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    let id = witness_id(&blocks[0], 0);
+    let needing = chunk(&blocks[0], 0);
+    manager.on_block_processed(&blocks[0]);
+    manager
+        .manager
+        .apply_core_statements(&certifying_block(&blocks[1], std::slice::from_ref(&needing)))
+        .unwrap();
+    assert!(manager.coded_item(&id).is_done());
+
+    let (outcome, pulls) = manager.send_accesses(accesses_from(&producers()[0], &needing)).unwrap();
+
+    assert_matches!(outcome, ContractAccessesOutcome::NotWanted);
+    assert!(pulls.is_empty());
+    assert!(code_pulls(manager.need_code(&needing, &[])).is_empty());
+    assert!(manager.code_pulls_after_timeouts(&needing, 1).is_empty());
+}
+
+/// The accesses are passed on while the block's trigger is still queued, and the chunk's
+/// certification reaches the final head before that trigger runs, so the trigger never tracks
+/// the witness.
+#[spice_only_test]
+fn a_chunk_whose_accesses_were_passed_on_before_its_trigger_expired_it_is_reported_certified() {
+    let (mut chain, blocks) = chain_with_blocks(3);
+    let mut manager = validator_manager(&chain, &blocks[1]);
+    let needing = chunk(&blocks[1], 0);
+    manager.on_block_processed(&blocks[0]);
+    let (outcome, _) = manager.send_accesses(accesses_from(&producers()[0], &needing)).unwrap();
+    assert_matches!(outcome, ContractAccessesOutcome::FromProducer(_));
+    let certified: Vec<SpiceChunkId> =
+        blocks[..2].iter().flat_map(|block| [chunk(block, 0), chunk(block, 1)]).collect();
+    manager.drop_uncertified_chunks(3..=3, &certified);
+    manager.set_final_head(&blocks[2]);
+    let _ = manager.manager.on_block_processed(blocks[1].hash(), manager.clock.now());
+    assert!(!manager.is_tracking(&CodedId::Witness(needing.clone())));
+    let certifier = certifying_block(&blocks[2], &certified);
+    save_and_record_block(&mut chain, &certifier);
+
+    let output = manager.manager.on_block_processed(certifier.hash(), manager.clock.now());
+
+    assert!(output.certified_chunks.contains(&needing));
 }

@@ -2,7 +2,7 @@ mod fetch;
 mod serve;
 
 pub(in crate::spice::data_manager) use fetch::{
-    certified_by, is_done, is_pushed_to, lowest_needed_height, made_pullable_by,
+    certified_by, certified_chunks, is_done, is_pushed_to, lowest_needed_height, made_pullable_by,
     may_still_be_tracked, needed_items,
 };
 use near_primitives::stateless_validation::state_witness::MAX_UNCOMPRESSED_STATE_WITNESS_SIZE;

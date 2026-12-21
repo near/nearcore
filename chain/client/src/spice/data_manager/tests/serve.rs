@@ -160,14 +160,14 @@ fn a_push_never_goes_to_a_producer() {
         .get_epoch_chunk_producers_for_shard(block.header().epoch_id(), ShardId::new(0))
         .unwrap()
         .remove(0);
-    let mut server = test_server(&chain);
+    let server = test_server(&chain);
     let policies =
         ServePolicies::new(chain.chain_store.store().chain_store(), chain.epoch_manager.clone());
     assert!(policies.recipients(&id).unwrap().contains(&me));
 
-    let pushed = server.build_push(&me, &id, &receipt_data(0, 1)).unwrap();
+    let recipients = server.push_recipients(&id).unwrap();
 
-    assert!(!pushed.recipients.contains(&me));
+    assert!(!recipients.contains(&me));
 }
 
 #[spice_only_test]
@@ -310,7 +310,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
 fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
-    let mut server = test_server(&chain);
+    let server = test_server(&chain);
     let validators: HashSet<AccountId> = chain
         .epoch_manager
         .get_chunk_validator_assignments(blocks[0].header().epoch_id(), ShardId::new(0), 1)
@@ -323,9 +323,22 @@ fn a_witness_push_goes_to_the_chunks_validators_that_do_not_produce_it() {
     assert!(!expected.is_empty(), "the push needs a recipient that is not a producer");
     assert!(validators.len() > expected.len(), "a producer must validate the chunk too");
 
+    let recipients = server.push_recipients(&id).unwrap();
+
+    assert_eq!(recipients, expected);
+}
+
+#[spice_only_test]
+fn a_push_goes_to_its_push_recipients() {
+    let (chain, blocks) = chain_with_blocks(1);
+    let id = witness_id(&blocks[0], 0);
+    let mut server = test_server(&chain);
+    let recipients = server.push_recipients(&id).unwrap();
+    assert!(!recipients.is_empty());
+
     let pushed = server.build_push(&producers()[0], &id, &witness_data(&blocks[0], 0)).unwrap();
 
-    assert_eq!(pushed.recipients, expected);
+    assert_eq!(pushed.recipients, recipients);
 }
 
 #[spice_only_test]

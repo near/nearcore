@@ -681,3 +681,51 @@ fn a_producer_whose_parked_witness_is_certified_can_park_its_next_push() {
 
     assert_matches!(push_next(&mut manager), Ok(PartsOutcome::Collecting));
 }
+
+/// The chunk of `shard` in `block`.
+fn chunk_of(block: &Block, shard: u64) -> SpiceChunkId {
+    SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(shard) }
+}
+
+#[spice_only_test]
+fn a_trigger_reports_every_chunk_its_block_certifies_whether_or_not_its_witness_is_tracked() {
+    let (mut chain, blocks) = chain_with_blocks(1);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    manager.on_block_processed(&blocks[0]);
+    let certified = vec![chunk_of(&blocks[0], 0), chunk_of(&blocks[0], 1)];
+    assert!(manager.is_tracking(&CodedId::Witness(certified[0].clone())));
+    assert!(!manager.is_tracking(&CodedId::Witness(certified[1].clone())));
+    let certifier = certifying_block(&blocks[0], &certified);
+    save_and_record_block(&mut chain, &certifier);
+    record_no_uncertified_chunks(&manager.store, &certifier);
+
+    let output = manager.manager.on_block_processed(certifier.hash(), manager.clock.now());
+
+    assert_eq!(
+        output.certified_chunks.into_iter().collect::<HashSet<_>>(),
+        certified.into_iter().collect::<HashSet<_>>()
+    );
+}
+
+/// The certification is final before the certifying block's trigger runs, so that trigger drops
+/// the witness as expired before it reads the block.
+#[spice_only_test]
+fn a_witness_that_expires_on_its_certifying_trigger_is_still_reported_certified() {
+    let (mut chain, blocks) = chain_with_blocks(3);
+    let mut manager = validator_manager(&chain, &blocks[0]);
+    manager.on_block_processed(&blocks[0]);
+    let chunk_id = chunk_of(&blocks[0], 0);
+    let witness = CodedId::Witness(chunk_id.clone());
+    assert!(manager.is_tracking(&witness));
+    let certified: Vec<SpiceChunkId> =
+        blocks[..2].iter().flat_map(|block| [chunk_of(block, 0), chunk_of(block, 1)]).collect();
+    manager.drop_uncertified_chunks(3..=3, &certified);
+    manager.set_final_head(&blocks[2]);
+    let certifier = certifying_block(&blocks[2], &certified);
+    save_and_record_block(&mut chain, &certifier);
+
+    let output = manager.manager.on_block_processed(certifier.hash(), manager.clock.now());
+
+    assert!(!manager.is_tracking(&witness));
+    assert!(output.certified_chunks.contains(&chunk_id));
+}

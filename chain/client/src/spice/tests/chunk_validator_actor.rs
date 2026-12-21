@@ -1,9 +1,11 @@
 use crate::spice::chunk_validator_actor::{
     MAX_PENDING_CHUNKS, PartialChunkData, SpiceChunkEndorsedByUs, SpiceChunkStateWitnessMessage,
-    SpiceChunkValidatorActor, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
+    SpiceChunkValidatorActor, SpiceChunksCertified, SpiceContractAccessesReceived,
+    SpiceContractCodeDelivered,
 };
 use crate::spice::data_distributor_actor::{CodeNeedChange, SpiceContractCodeNeeds};
 use crate::spice::data_distributor_wire::WireVerifier;
+use crate::spice::tests::save_and_record_block;
 use assert_matches::assert_matches;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::{Handler, IntoAsyncSender, IntoSender, Sender, noop};
@@ -36,11 +38,13 @@ use near_o11y::testonly::init_test_logger;
 use near_parameters::{ActionCosts, RuntimeConfigStore};
 use near_primitives::apply::ApplyChunkReason;
 use near_primitives::bandwidth_scheduler::BandwidthRequests;
+use near_primitives::block::Tip;
+use near_primitives::block_body::SpiceCoreStatement;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::gas::Gas;
 use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::receipt::Receipt;
-use near_primitives::shard_layout::ShardUId;
+use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::sharding::ReceiptProof;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::partial_data::CodeBlob;
@@ -55,13 +59,16 @@ use near_primitives::stateless_validation::{
 };
 use near_primitives::test_utils::{TestBlockBuilder, create_test_signer};
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{Balance, ChunkExecutionResult, ShardId, SpiceChunkId};
+use near_primitives::types::{
+    AccountId, AccountInfo, Balance, ChunkExecutionResult, ShardId, SpiceChunkId,
+};
 use near_primitives::utils::get_execution_results_key;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
 use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
+use near_store::adapter::StoreUpdateAdapter as _;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::get_genesis_state_roots;
 use parking_lot::RwLock;
@@ -104,18 +111,15 @@ fn test_valid_witness_adds_endorsement_to_core_state() {
     let (_, post_state_root) =
         simulate_chunk_application(&actor, &block, &prev_block, &starting_state_root);
 
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
+    assert!(!actor.endorsed(&block));
     send_empty_contract_accesses(&mut actor, &block);
     actor.handle(witness_message.span_wrap());
 
-    let block_execution_results =
-        actor.core_reader.get_block_execution_results(block.header()).unwrap().unwrap();
-    assert_eq!(block_execution_results.0.len(), 1);
     let shard_id = block.chunks()[0].shard_id();
-    assert_eq!(
-        block_execution_results.0.get(&shard_id).unwrap().chunk_extra.state_root(),
-        &post_state_root
-    );
+    let stored = actor.core_reader.get_endorsement(block.hash(), shard_id, &actor.me).unwrap();
+    let receipts_root = test_receipt_proofs_root(&actor, &block);
+    let expected = test_execution_result(receipts_root, post_state_root);
+    assert_eq!(stored.execution_result_hash, expected.compute_hash());
 }
 
 #[spice_only_test]
@@ -200,11 +204,13 @@ fn test_invalid_witness_does_not_record_endorsement_in_core() {
         invalid_witness_message(&actor, &block, &prev_block, &starting_state_root);
 
     actor.handle(witness_message.span_wrap());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
+    assert!(!actor.endorsed(&block));
 }
 
+/// The data distributor delivers only the witnesses of processed blocks, so one whose block header
+/// is not stored is dropped, not kept for the block.
 #[spice_only_test]
-fn test_witness_arriving_before_block_without_accesses_message() {
+fn a_witness_whose_block_header_is_not_stored_is_dropped() {
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
     let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
@@ -215,7 +221,7 @@ fn test_witness_arriving_before_block_without_accesses_message() {
     let block = build_block(&actor.chain, &prev_block);
     let witness_message = valid_witness_message(&actor, &block, &prev_block, &starting_state_root);
     actor.handle(witness_message.span_wrap());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
+    assert_eq!(actor.actor.pending_chunks().len(), 0);
 
     process_block_sync(
         &mut actor.chain,
@@ -225,12 +231,8 @@ fn test_witness_arriving_before_block_without_accesses_message() {
     )
     .unwrap();
     actor.handle(ProcessedBlock { block_hash: *block.hash() });
-    assert_matches!(
-        drain_all_code_needs(&mut actor.needs_rc).as_slice(),
-        [SpiceContractCodeNeeds { chunk, change: CodeNeedChange::NoLongerNeeded }]
-            if *chunk == shard_chunk(&block)
-    );
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
+    assert!(!actor.endorsed(&block));
+    assert_no_code_needs(&mut actor.needs_rc);
 }
 
 #[spice_only_test]
@@ -246,41 +248,11 @@ fn test_witness_arriving_before_execution_results_for_parent() {
 
     send_empty_contract_accesses(&mut actor, &block);
     actor.handle(witness_message.span_wrap());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
+    assert!(!actor.endorsed(&block));
 
     record_execution_results(&actor, &prev_block, starting_state_root);
     actor.handle(ExecutionResultEndorsed { block_hash: *prev_block.hash() });
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
-}
-
-#[spice_only_test]
-fn test_witness_arriving_before_block_and_execution_results() {
-    let mut actor = setup();
-    let head = actor.chain_store.head().unwrap();
-    let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
-
-    let starting_state_root = test_starting_state_root(&actor);
-
-    let block = build_block(&actor.chain, &prev_block);
-    let witness_message = valid_witness_message(&actor, &block, &prev_block, &starting_state_root);
-
-    actor.handle(witness_message.span_wrap());
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
-
-    process_block_sync(
-        &mut actor.chain,
-        block.clone().into(),
-        Provenance::PRODUCED,
-        &mut BlockProcessingArtifact::default(),
-    )
-    .unwrap();
-    send_empty_contract_accesses(&mut actor, &block);
-    actor.handle(ProcessedBlock { block_hash: *block.hash() });
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
-
-    record_execution_results(&actor, &prev_block, starting_state_root);
-    actor.handle(ExecutionResultEndorsed { block_hash: *prev_block.hash() });
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
+    assert!(actor.endorsed(&block));
 }
 
 struct FakeSpawner {
@@ -312,9 +284,16 @@ struct TestActor {
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     core_reader: SpiceCoreReader,
     core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
+    /// The account the actor validates as.
+    me: AccountId,
 }
 
 impl TestActor {
+    /// Whether our endorsement of the block's only chunk is stored.
+    fn endorsed(&self, block: &Block) -> bool {
+        self.core_reader.endorsement_exists(block.hash(), block.chunks()[0].shard_id(), &self.me)
+    }
+
     /// Hands `accesses` to the actor as the data distributor does: only once the wire module
     /// verified them.
     fn send_accesses(&mut self, accesses: SpiceChunkContractAccesses) {
@@ -345,6 +324,14 @@ where
 }
 
 fn build_block(chain: &Chain, prev_block: &Block) -> Arc<Block> {
+    build_block_with_statements(chain, prev_block, vec![])
+}
+
+fn build_block_with_statements(
+    chain: &Chain,
+    prev_block: &Block,
+    statements: Vec<SpiceCoreStatement>,
+) -> Arc<Block> {
     let block_producer = chain
         .epoch_manager
         .get_block_producer_info(prev_block.header().epoch_id(), prev_block.header().height() + 1)
@@ -352,11 +339,20 @@ fn build_block(chain: &Chain, prev_block: &Block) -> Arc<Block> {
     let signer = Arc::new(create_test_signer(block_producer.account_id().as_str()));
     TestBlockBuilder::from_prev_block(Clock::real(), prev_block, signer)
         .chunks(get_fake_next_block_chunk_headers(&prev_block, chain.epoch_manager.as_ref()))
-        .spice_core_statements(vec![])
+        .spice_core_statements(statements)
         .build()
 }
 
 fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestActor {
+    setup_tracking(genesis, signer, TrackedShardsConfig::NoShards)
+}
+
+/// The actor on `genesis`, signing as `signer` and applying the shards `tracked_shards` names.
+fn setup_tracking(
+    genesis: Genesis,
+    signer: Arc<ValidatorSigner>,
+    tracked_shards: TrackedShardsConfig,
+) -> TestActor {
     init_test_logger();
     let chain = get_chain_with_genesis(Clock::real(), genesis.clone());
     let epoch_manager = chain.epoch_manager.clone();
@@ -390,6 +386,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
     let (needs_sc, needs_rc) = unbounded_channel();
     let (endorsed_sc, endorsed_rc) = unbounded_channel();
 
+    let me = signer.validator_id().clone();
     let validator_signer = MutableConfigValue::new(Some(signer), "validator_signer");
     let core_writer_actor = Arc::new(RwLock::new(SpiceCoreWriterActor::new(
         runtime.store().chain_store(),
@@ -412,6 +409,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
             &ChainGenesis::new(&genesis.config),
             runtime.clone(),
             epoch_manager.clone(),
+            ShardTracker::new(tracked_shards, epoch_manager.clone(), validator_signer.clone()),
             network_adapter,
             validator_signer,
             core_writer_sender.clone(),
@@ -428,6 +426,7 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
         core_reader,
         core_writer_sender,
         chain,
+        me,
     };
 
     let mut prev_block = actor.chain.genesis_block();
@@ -446,10 +445,12 @@ fn setup_with_genesis(genesis: Genesis, signer: Arc<ValidatorSigner>) -> TestAct
     actor
 }
 
+/// The actor runs as `test-validator`, a chunk validator that produces nothing, so it validates
+/// the chunks of `test-producer` without applying them.
 fn setup() -> TestActor {
     let validator = "test-validator";
     let genesis = TestGenesisBuilder::new()
-        .validators_spec(ValidatorsSpec::desired_roles(&[validator], &[]))
+        .validators_spec(ValidatorsSpec::desired_roles(&["test-producer"], &[validator]))
         .build();
     setup_with_genesis(genesis, Arc::new(create_test_signer(&validator)))
 }
@@ -463,22 +464,29 @@ fn test_chunk_endorsement(
     assert_eq!(block.chunks().len(), 1);
     SpiceChunkEndorsement::new(
         SpiceChunkId { block_hash: *block.hash(), shard_id: block.chunks()[0].shard_id() },
-        ChunkExecutionResult {
-            chunk_extra: ChunkExtra::new(
-                &state_root,
-                CryptoHash::default(),
-                vec![],
-                Gas::ZERO,
-                GAS_LIMIT,
-                Balance::ZERO,
-                Some(CongestionInfo::default()),
-                BandwidthRequests::empty(),
-                None,
-            ),
-            outgoing_receipts_root,
-        },
+        test_execution_result(outgoing_receipts_root, state_root),
         &create_test_signer(&validator),
     )
+}
+
+fn test_execution_result(
+    outgoing_receipts_root: CryptoHash,
+    state_root: CryptoHash,
+) -> ChunkExecutionResult {
+    ChunkExecutionResult {
+        chunk_extra: ChunkExtra::new(
+            &state_root,
+            CryptoHash::default(),
+            vec![],
+            Gas::ZERO,
+            GAS_LIMIT,
+            Balance::ZERO,
+            Some(CongestionInfo::default()),
+            BandwidthRequests::empty(),
+            None,
+        ),
+        outgoing_receipts_root,
+    }
 }
 
 fn test_receipt_proofs_root(actor: &TestActor, block: &Block) -> CryptoHash {
@@ -760,7 +768,7 @@ fn test_empty_contract_accesses_finalizes_witness() {
     );
 
     // Witness should be finalized (endorsement recorded).
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
+    assert!(actor.endorsed(&block));
 }
 
 #[spice_only_test]
@@ -780,7 +788,7 @@ fn test_witness_before_empty_accesses() {
         [SpiceContractCodeNeeds { chunk, change: CodeNeedChange::NoLongerNeeded }]
             if *chunk == shard_chunk(&block)
     );
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_some());
+    assert!(actor.endorsed(&block));
 
     let accesses = make_contract_accesses(&block, HashSet::new());
     actor.send_accesses(accesses);
@@ -811,7 +819,7 @@ fn test_witness_without_accesses_message_requests_its_missing_contracts() {
 
     let requests = drain_code_needs(&mut actor.needs_rc);
     assert_eq!(requests, vec![contracts.clone()]);
-    assert!(actor.core_reader.get_block_execution_results(block.header()).unwrap().is_none());
+    assert!(!actor.endorsed(&block));
 
     let accesses = make_contract_accesses(&block, contracts);
     actor.send_accesses(accesses);
@@ -840,17 +848,20 @@ fn test_contract_accesses_sends_request_for_missing() {
     assert_eq!(requests[0], HashSet::from([hash_a, hash_b]));
 }
 
+/// The actor runs as `test-validator-1`, which produces nothing; the shard has two producers, so
+/// two witness candidates can arrive for one chunk.
 fn setup_two_validators() -> TestActor {
     let genesis = TestGenesisBuilder::new()
         .validators_spec(ValidatorsSpec::desired_roles(
-            &["test-validator-1", "test-validator-2"],
-            &[],
+            &["test-validator-2", "test-producer"],
+            &["test-validator-1"],
         ))
         .build();
     setup_with_genesis(genesis, Arc::new(create_test_signer("test-validator-1")))
 }
 
-/// Drain all SpiceChunkEndorsement messages from network_rc.
+/// Drains the SpiceChunkEndorsement messages from network_rc, each endorsement once however many
+/// peers it went to.
 fn drain_endorsements(
     network_rc: &mut UnboundedReceiver<PeerManagerMessageRequest>,
 ) -> Vec<SpiceChunkEndorsement> {
@@ -860,6 +871,7 @@ fn drain_endorsements(
             _,
             endorsement,
         )) = msg
+            && !endorsements.contains(&endorsement)
         {
             endorsements.push(endorsement);
         }
@@ -1467,8 +1479,8 @@ fn an_accesses_message_after_our_endorsement_before_it_is_stored_sends_no_need()
     assert_no_code_needs(&mut actor.needs_rc);
 }
 
-/// A candidate witness that is not ready when its code arrives waits for its block again, and is
-/// validated once the block is ready.
+/// A candidate witness that is not ready when its code arrives waits for its parent's execution
+/// results again, and is validated once they are stored.
 #[spice_only_test]
 fn candidate_witness_not_ready_when_its_code_arrives_is_validated_later() {
     let mut actor = setup_two_validators();
@@ -1678,10 +1690,11 @@ fn honest_witness_after_a_failed_fake_uses_the_code_already_received() {
     assert_eq!(drain_endorsements(&mut actor.network_rc).len(), 1);
 }
 
-/// A witness that waited for its block is dropped without requesting code once our
-/// endorsement exists.
+/// A witness that waited for its parent's execution results is dropped without requesting code
+/// once our endorsement exists.
 #[spice_only_test]
-fn witness_waiting_for_its_block_requests_no_code_once_our_endorsement_exists() {
+fn witness_waiting_for_its_parents_execution_results_requests_no_code_once_our_endorsement_exists()
+{
     let mut actor = setup();
     let head = actor.chain_store.head().unwrap();
     let prev_block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
@@ -1730,4 +1743,233 @@ fn max_contracts_per_request_covers_chunk_gas_limit() {
         function_call_base.gas,
         max_calls_per_chunk,
     );
+}
+
+/// A stored child of `parent` whose core statements certify `parent`'s chunk; not processed.
+fn certifying_child(actor: &mut TestActor, parent: &Block) -> Arc<Block> {
+    let statement = SpiceCoreStatement::ChunkExecutionResult {
+        chunk_id: shard_chunk(parent),
+        execution_result: test_execution_result(CryptoHash::default(), CryptoHash::default()),
+    };
+    let child = build_block_with_statements(&actor.chain, parent, vec![statement]);
+    save_and_record_block(&mut actor.chain, &child);
+    child
+}
+
+/// Sends accesses listing one contract for the chunk of `block`, which this node lacks.
+fn send_accesses_listing_a_contract(actor: &mut TestActor, block: &Block) -> CodeHash {
+    let (code_hash, _) = test_contract(b"contract");
+    actor.send_accesses(make_contract_accesses(block, HashSet::from([code_hash.clone()])));
+    code_hash
+}
+
+fn set_final_head(actor: &TestActor, block: &Block) {
+    let mut store_update = actor.chain_store.store().store_update();
+    store_update.chain_store_update().set_final_head(&Tip::from_header(block.header()));
+    store_update.commit();
+}
+
+/// Two shards, and `test-validator` stakes too little for a whole mandate, so a height designates
+/// it for at most one of them.
+fn setup_with_a_validator_designated_for_one_shard() -> TestActor {
+    let account = |name: &str, near: u128| AccountInfo {
+        account_id: name.parse().unwrap(),
+        public_key: create_test_signer(name).public_key(),
+        amount: Balance::from_near(near),
+    };
+    let validators = vec![
+        account("test-producer", 11_000),
+        account("test-validator-2", 10_000),
+        account("test-validator", 100),
+    ];
+    let genesis = TestGenesisBuilder::new()
+        .shard_layout(ShardLayout::multi_shard(2, 0))
+        .validators_spec(ValidatorsSpec::raw(validators, 1, 1, 2))
+        .build();
+    setup_with_genesis(genesis, Arc::new(create_test_signer("test-validator")))
+}
+
+#[spice_only_test]
+fn accesses_for_a_chunk_this_validator_is_not_designated_for_open_no_entry_and_send_no_need() {
+    let mut actor = setup_with_a_validator_designated_for_one_shard();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let epoch_id = block.header().epoch_id();
+    assert!(actor.epoch_manager.get_validator_by_account_id(epoch_id, &actor.me).is_ok());
+    let (designated, not_designated): (Vec<ShardId>, Vec<ShardId>) =
+        actor.epoch_manager.get_shard_layout(epoch_id).unwrap().shard_ids().partition(|shard_id| {
+            actor
+                .epoch_manager
+                .get_chunk_validator_assignments(epoch_id, *shard_id, block.header().height())
+                .unwrap()
+                .contains(&actor.me)
+        });
+    let ([designated], [not_designated]) = (designated.as_slice(), not_designated.as_slice())
+    else {
+        panic!("the validator must be designated for exactly one of the two shards");
+    };
+    let (code_hash, _) = test_contract(b"contract");
+    let accesses_for = |shard_id: ShardId| {
+        let chunk_id = SpiceChunkId { block_hash: *block.hash(), shard_id };
+        let signer = create_test_signer("test-producer");
+        SpiceChunkContractAccesses::new(chunk_id, HashSet::from([code_hash.clone()]), &signer)
+    };
+
+    actor.send_accesses(accesses_for(*not_designated));
+    assert_no_code_needs(&mut actor.needs_rc);
+    assert!(actor.actor.pending_chunks().is_empty());
+
+    actor.send_accesses(accesses_for(*designated));
+    assert_eq!(drain_code_needs(&mut actor.needs_rc), vec![HashSet::from([code_hash])]);
+}
+
+#[spice_only_test]
+fn accesses_for_a_shard_this_node_applies_itself_open_no_entry_and_send_no_need() {
+    let genesis = TestGenesisBuilder::new()
+        .validators_spec(ValidatorsSpec::desired_roles(&["test-producer"], &["test-validator"]))
+        .build();
+    let signer = Arc::new(create_test_signer("test-validator"));
+    let mut actor = setup_tracking(genesis, signer, TrackedShardsConfig::AllShards);
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+
+    send_accesses_listing_a_contract(&mut actor, &block);
+
+    assert_no_code_needs(&mut actor.needs_rc);
+    assert_eq!(actor.actor.pending_chunks().len(), 0);
+}
+
+/// Enough endorsements store the chunk's execution result before any block certifies it, and ours
+/// still goes into that block, so accesses still open the entry.
+#[spice_only_test]
+fn accesses_for_a_chunk_with_a_stored_execution_result_not_certified_by_a_block_open_its_entry() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let chunk = shard_chunk(&block);
+    let mut store_update = actor.chain_store.store().store_update();
+    store_update.insert_ser(
+        DBCol::execution_results(),
+        &get_execution_results_key(&chunk.block_hash, chunk.shard_id),
+        &test_execution_result(CryptoHash::default(), CryptoHash::default()),
+    );
+    store_update.commit();
+
+    let code_hash = send_accesses_listing_a_contract(&mut actor, &block);
+
+    assert_eq!(drain_code_needs(&mut actor.needs_rc), vec![HashSet::from([code_hash])]);
+    assert_eq!(actor.actor.pending_chunks().len(), 1);
+}
+
+#[spice_only_test]
+fn a_certified_chunk_report_drops_its_chunk_and_releases_its_code() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let code_hash = send_accesses_listing_a_contract(&mut actor, &block);
+    assert_eq!(drain_code_needs(&mut actor.needs_rc), vec![HashSet::from([code_hash])]);
+
+    actor.handle(SpiceChunksCertified { chunks: vec![shard_chunk(&block)] });
+
+    assert_matches!(
+        drain_all_code_needs(&mut actor.needs_rc).as_slice(),
+        [SpiceContractCodeNeeds { chunk, change: CodeNeedChange::NoLongerNeeded }]
+            if *chunk == shard_chunk(&block)
+    );
+    assert_eq!(actor.actor.missing_code(&shard_chunk(&block)), None);
+    assert_eq!(actor.actor.pending_chunks().len(), 0);
+}
+
+/// A block certifying the chunk can reach the validator before a witness the data distributor
+/// delivered ahead of that block's trigger, so only the data manager's report drops the chunk.
+#[spice_only_test]
+fn a_processed_block_certifying_a_chunk_leaves_it_pending_until_it_is_reported_certified() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    send_accesses_listing_a_contract(&mut actor, &block);
+    drain_all_code_needs(&mut actor.needs_rc);
+
+    let certifier = certifying_child(&mut actor, &block);
+    actor.handle(ProcessedBlock { block_hash: *certifier.hash() });
+
+    assert_no_code_needs(&mut actor.needs_rc);
+    assert_eq!(actor.actor.pending_chunks(), vec![shard_chunk(&block)]);
+    actor.handle(SpiceChunksCertified { chunks: vec![shard_chunk(&block)] });
+    assert!(actor.actor.pending_chunks().is_empty());
+}
+
+#[spice_only_test]
+fn a_certified_chunk_report_drops_its_waiting_witness() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let block = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let prev_block = actor.chain_store.get_block(&head.prev_block_hash).unwrap();
+    let starting_state_root = test_starting_state_root(&actor);
+    let witness_message = valid_witness_message(&actor, &block, &prev_block, &starting_state_root);
+    actor.handle(witness_message.span_wrap());
+    assert_eq!(actor.actor.pending_chunks().len(), 1);
+
+    actor.handle(SpiceChunksCertified { chunks: vec![shard_chunk(&block)] });
+    assert_eq!(actor.actor.pending_chunks().len(), 0);
+
+    record_execution_results(&actor, &prev_block, starting_state_root);
+    actor.handle(ExecutionResultEndorsed { block_hash: *prev_block.hash() });
+    assert!(!actor.endorsed(&block));
+}
+
+/// Two blocks on one parent at one height: the first processed is canonical, the second a fork.
+fn canonical_and_fork(actor: &mut TestActor, parent: &Block) -> (Arc<Block>, Arc<Block>) {
+    let canonical = process_child_block(actor, parent);
+    let fork = build_block(&actor.chain, parent);
+    assert_ne!(fork.hash(), canonical.hash());
+    save_and_record_block(&mut actor.chain, &fork);
+    assert_eq!(
+        actor.chain_store.get_block_hash_by_height(canonical.header().height()).unwrap(),
+        *canonical.hash()
+    );
+    (canonical, fork)
+}
+
+#[spice_only_test]
+fn a_fork_chunk_is_dropped_when_the_final_head_passes_it_and_a_canonical_one_at_that_height_stays()
+{
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let parent = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let (canonical, fork) = canonical_and_fork(&mut actor, &parent);
+    let child = process_child_block(&mut actor, &canonical);
+    send_accesses_listing_a_contract(&mut actor, &canonical);
+    send_accesses_listing_a_contract(&mut actor, &fork);
+    assert_eq!(drain_code_needs(&mut actor.needs_rc).len(), 2);
+
+    actor.handle(ProcessedBlock { block_hash: *child.hash() });
+    assert_no_code_needs(&mut actor.needs_rc);
+
+    set_final_head(&actor, &canonical);
+    actor.handle(ProcessedBlock { block_hash: *child.hash() });
+
+    assert_matches!(
+        drain_all_code_needs(&mut actor.needs_rc).as_slice(),
+        [SpiceContractCodeNeeds { chunk, change: CodeNeedChange::NoLongerNeeded }]
+            if *chunk == shard_chunk(&fork)
+    );
+    assert_eq!(actor.actor.missing_code(&shard_chunk(&fork)), None);
+    assert!(actor.actor.missing_code(&shard_chunk(&canonical)).is_some());
+}
+
+#[spice_only_test]
+fn accesses_for_a_fork_chunk_at_or_below_the_final_head_open_no_entry() {
+    let mut actor = setup();
+    let head = actor.chain_store.head().unwrap();
+    let parent = actor.chain_store.get_block(&head.last_block_hash).unwrap();
+    let (canonical, fork) = canonical_and_fork(&mut actor, &parent);
+    let child = process_child_block(&mut actor, &canonical);
+    set_final_head(&actor, &canonical);
+    actor.handle(ProcessedBlock { block_hash: *child.hash() });
+
+    send_accesses_listing_a_contract(&mut actor, &fork);
+
+    assert_no_code_needs(&mut actor.needs_rc);
+    assert_eq!(actor.actor.pending_chunks().len(), 0);
 }

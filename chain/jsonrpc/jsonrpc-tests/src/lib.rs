@@ -228,6 +228,7 @@ pub fn create_test_setup_with_accounts_and_validity(
             spice_chunk_validator_adapter.as_sender(),
             spice_chunk_validator_adapter.as_sender(),
             spice_chunk_validator_adapter.as_sender(),
+            spice_chunk_validator_adapter.as_sender(),
         );
         let spice_data_distributor_addr =
             actor_system.spawn_tokio_actor(spice_data_distributor_actor);
@@ -259,6 +260,7 @@ pub fn create_test_setup_with_accounts_and_validity(
             &chain_genesis,
             runtime.clone(),
             epoch_manager.clone(),
+            shard_tracker.clone(),
             noop().into_multi_sender(),
             signer.clone(),
             spice_core_writer_adapter.as_sender(),

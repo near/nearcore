@@ -5,9 +5,8 @@ use crate::stateless_validation::contracts_cache_contains_contract;
 use lru::LruCache;
 use near_async::futures::{AsyncComputationSpawner, AsyncComputationSpawnerExt as _};
 use near_async::messaging::{Handler, IntoSender as _, Sender};
-use near_chain::spice::activation::{
-    SpiceMessageGate, SpiceMessageKind, is_spice_or_last_pre_spice_block,
-};
+use near_chain::spice::activation::{SpiceMessageGate, SpiceMessageKind};
+use near_chain::spice::chunk_application::applies_chunk_itself;
 use near_chain::spice::chunk_validation::{
     spice_pre_validate_chunk_state_witness, spice_validate_chunk_state_witness,
 };
@@ -17,11 +16,12 @@ use near_chain::types::RuntimeAdapter;
 use near_chain::{ApplyChunksSpawner, Block, ChainGenesis, ChainStore, ChainStoreAccess, Error};
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
+use near_epoch_manager::shard_tracker::ShardTracker;
 use near_network::client::SpiceChunkEndorsementMessage;
 use near_network::recv_permit::RecvMessagePermit;
 use near_network::types::{NetworkRequests, PeerManagerAdapter, PeerManagerMessageRequest};
 use near_o11y::span_wrapped_msg::SpanWrapped;
-use near_primitives::hash::CryptoHash;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::partial_data::CodeBlob;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
@@ -29,13 +29,13 @@ use near_primitives::stateless_validation::contract_distribution::{
     CodeBytes, CodeHash, MAX_CONTRACTS_PER_REQUEST, MAX_UNCOMPRESSED_CONTRACT_CODE_PER_REQUEST_SIZE,
 };
 use near_primitives::types::validator_stake::ValidatorStake;
-use near_primitives::types::{AccountId, EpochId};
+use near_primitives::types::{AccountId, BlockHeight, EpochId};
 use near_primitives::types::{BlockExecutionResults, SpiceChunkId};
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::PROTOCOL_VERSION;
 use near_store::Store;
 use near_store::adapter::StoreAdapter as _;
-use std::collections::hash_map::Entry;
+use pending_chunks::{Admission, PendingChunks, WaitingWitnesses};
 use std::collections::{HashMap, HashSet};
 use std::iter::repeat_n;
 use std::mem;
@@ -43,6 +43,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 mod boundary;
+mod pending_chunks;
 
 // Each pending chunk stores its uncompressed witness candidates plus uncompressed contracts.
 // A chunk holds at most one candidate per producer of its shard, each bounded by
@@ -60,6 +61,7 @@ pub struct SpiceChunkValidatorActor {
     chain_store: ChainStore,
     runtime_adapter: Arc<dyn RuntimeAdapter>,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
+    shard_tracker: ShardTracker,
     network_adapter: PeerManagerAdapter,
 
     validator_signer: MutableValidatorSigner,
@@ -68,14 +70,14 @@ pub struct SpiceChunkValidatorActor {
     contract_code_needs_sender: Sender<SpiceContractCodeNeeds>,
     myself_sender: Sender<SpiceChunkEndorsedByUs>,
 
-    /// Witnesses we cannot process yet because the referenced block, or the execution
-    /// results it depends on, are not in the store.
-    waiting_for_block: HashMap<CryptoHash, Vec<SpiceChunkStateWitnessMessage>>,
     validation_spawner: Arc<dyn AsyncComputationSpawner>,
 
-    /// Per-chunk witness candidates and contract code, until our endorsement exists. A chunk
-    /// dropped from it no longer needs code.
-    partial_chunk_data: LruCache<SpiceChunkId, PartialChunkData>,
+    /// Chunks this node may still endorse. A witness delivered to this node opens an entry, and so
+    /// do accesses for a chunk this node is a designated validator of and does not apply itself.
+    /// An entry leaves when its chunk is reported certified by a processed block, on our
+    /// endorsement, once the final head passes it on a fork, or on LRU eviction. A chunk whose
+    /// entry leaves no longer needs code.
+    pending: PendingChunks,
     /// Chunks we endorsed, including those whose endorsement the core writer has not stored yet.
     endorsed: LruCache<SpiceChunkId, ()>,
 
@@ -88,7 +90,7 @@ pub(super) struct PartialChunkData {
     accesses: Accesses,
     /// Code received so far, delivered or taken from another pending chunk.
     code: HashMap<CodeHash, CodeBytes>,
-    /// Candidates whose block is ready, waiting for contract code.
+    /// Candidates ready for validation, waiting for contract code.
     candidates: Vec<WitnessCandidate>,
 }
 
@@ -256,6 +258,13 @@ pub struct SpiceContractCodeDelivered {
     pub code: CodeBlob,
 }
 
+/// Chunks a processed block certifies. After this message the validator receives no witness for
+/// these chunks, and no contract accesses it would accept.
+#[derive(Debug, PartialEq)]
+pub struct SpiceChunksCertified {
+    pub chunks: Vec<SpiceChunkId>,
+}
+
 /// Our endorsement of the chunk was produced.
 #[derive(Debug, PartialEq)]
 pub struct SpiceChunkEndorsedByUs {
@@ -270,6 +279,7 @@ impl SpiceChunkValidatorActor {
         genesis: &ChainGenesis,
         runtime_adapter: Arc<dyn RuntimeAdapter>,
         epoch_manager: Arc<dyn EpochManagerAdapter>,
+        shard_tracker: ShardTracker,
         network_adapter: PeerManagerAdapter,
         validator_signer: MutableValidatorSigner,
         core_writer_sender: Sender<SpiceChunkEndorsementMessage>,
@@ -283,11 +293,13 @@ impl SpiceChunkValidatorActor {
         // See ChunkValidator::new in c/c/s/s/chunk_validator/mod.rs for rationale used currently.
         let validation_thread_limit =
             runtime_adapter.get_shard_limit(PROTOCOL_VERSION) as usize * 3;
+        let pending =
+            PendingChunks::new(store.chain_store(), NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap());
         Self {
-            waiting_for_block: HashMap::new(),
             chain_store: ChainStore::new(store, true, genesis.transaction_validity_period),
             runtime_adapter,
             epoch_manager,
+            shard_tracker,
             network_adapter,
             validator_signer,
             core_reader,
@@ -295,7 +307,7 @@ impl SpiceChunkValidatorActor {
             contract_code_needs_sender,
             myself_sender,
             validation_spawner: validation_spawner.into_spawner(validation_thread_limit),
-            partial_chunk_data: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
+            pending,
             endorsed: LruCache::new(NonZeroUsize::new(MAX_PENDING_CHUNKS).unwrap()),
             spice_gate: SpiceMessageGate::default(),
         }
@@ -310,40 +322,28 @@ impl SpiceChunkValidatorActor {
     /// The code the pending chunk misses; `None` for a chunk not pending.
     #[cfg(test)]
     pub(super) fn missing_code(&self, chunk_id: &SpiceChunkId) -> Option<HashSet<CodeHash>> {
-        self.partial_chunk_data.peek(chunk_id).map(PartialChunkData::missing)
+        self.pending.peek(chunk_id).map(PartialChunkData::missing)
+    }
+
+    /// The chunks this node holds an entry or a waiting witness for.
+    #[cfg(any(test, feature = "test_features"))]
+    pub fn pending_chunks(&self) -> Vec<SpiceChunkId> {
+        self.pending.chunks()
     }
 }
 
-// TODO(spice): Since data distributor makes sure block is available before witness is sent to the
-// chunk validator actor we don't need to handle possibility of missing blocks in this actor.
+// The data distributor delivers witnesses only for processed blocks, so no witness waits for its
+// block: a waiting witness waits for execution results, and `ExecutionResultEndorsed` releases it.
 impl Handler<ProcessedBlock> for SpiceChunkValidatorActor {
     fn handle(&mut self, ProcessedBlock { block_hash }: ProcessedBlock) {
-        // Pre-spice chunks are validated as part of block processing; no witness
-        // can be waiting on a pre-spice block — except a last pre-spice block, whose
-        // boundary witness can arrive before the block itself.
-        match is_spice_or_last_pre_spice_block(
-            &self.chain_store,
-            self.epoch_manager.as_ref(),
-            &block_hash,
-        ) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(err) => {
-                tracing::error!(target: "spice_chunk_validator", %block_hash, ?err, "failed to get block header");
-                return;
+        match self.pending.drop_final_forks() {
+            Ok(dropped) => {
+                for chunk_id in dropped {
+                    send_code_no_longer_needed(&self.contract_code_needs_sender, chunk_id);
+                }
             }
-        }
-        let block = match self.chain_store.get_block(&block_hash) {
-            Ok(block) => block,
             Err(err) => {
-                tracing::error!(target: "spice_chunk_validator", %block_hash, ?err, "failed to get block");
-                return;
-            }
-        };
-
-        if let Some(signer) = self.validator_signer.get() {
-            if let Err(err) = self.process_waiting_for_block(block, signer) {
-                tracing::error!(target: "spice_chunk_validator", %block_hash, ?err, "failed to process data waiting for block");
+                tracing::error!(target: "spice_chunk_validator", %block_hash, ?err, "failed to drop the chunks of forks below the final head");
             }
         }
     }
@@ -357,8 +357,10 @@ impl Handler<ExecutionResultEndorsed> for SpiceChunkValidatorActor {
                 let next_block = self.chain_store.get_block(&next_block_hash).expect(
                     "block added to next blocks only after it's processed so it should be in store",
                 );
-                if let Err(err) = self.process_waiting_for_block(next_block, signer.clone()) {
-                    tracing::error!(target: "spice_chunk_validator", %next_block_hash, %block_hash, ?err, "failed to process data waiting for block");
+                if let Err(err) =
+                    self.process_witnesses_awaiting_parent_results(next_block, signer.clone())
+                {
+                    tracing::error!(target: "spice_chunk_validator", %next_block_hash, %block_hash, ?err, "failed to process witnesses awaiting their parent's execution results");
                 }
             }
         }
@@ -380,6 +382,15 @@ impl Handler<SpiceContractCodeDelivered> for SpiceChunkValidatorActor {
         let code_hash = code.code_hash().clone();
         let code = CodeBytes(code.into_bytes().into());
         self.handle_contract_code_delivered(code_hash, code);
+    }
+}
+
+impl Handler<SpiceChunksCertified> for SpiceChunkValidatorActor {
+    fn handle(&mut self, msg: SpiceChunksCertified) {
+        let SpiceChunksCertified { chunks } = msg;
+        for chunk_id in &chunks {
+            self.forget(chunk_id);
+        }
     }
 }
 
@@ -426,12 +437,12 @@ impl SpiceChunkValidatorActor {
         );
         // TODO(spice): Implementing saving latest witness based on configuration.
 
+        // The data distributor delivers only the witnesses of processed blocks.
+        let header = self.chain_store.get_block_header(&chunk_id.block_hash)?;
         match self.witness_processing_readiness(&msg.witness)? {
             WitnessProcessingReadiness::NotReady => {
-                // Block not ready: store for block arrival notification.
-                // TODO(spice): Implement additional checks (size limit, distance to head) before adding witness to `waiting_for_block`. See non-spice handle_orphan_witness().
-                self.waiting_for_block.entry(chunk_id.block_hash).or_default().push(msg);
-                Ok(())
+                // TODO(spice-data-distribution): bound the bytes the waiting witnesses hold.
+                self.wait_for_parent_results(header.height(), msg)
             }
             WitnessProcessingReadiness::Ready(_) => self.add_candidate(msg, signer),
         }
@@ -444,18 +455,7 @@ impl SpiceChunkValidatorActor {
         let chunk_id = witness.chunk_id();
         let block_hash = chunk_id.block_hash;
         let shard_id = chunk_id.shard_id;
-        let block = match self.chain_store.get_block(&block_hash) {
-            Ok(block) => block,
-            Err(Error::DBNotFoundErr(err)) => {
-                tracing::debug!(
-                    target: "spice_chunk_validator",
-                    ?chunk_id,
-                    ?err,
-                    "witness for block isn't ready for processing; block is missing");
-                return Ok(WitnessProcessingReadiness::NotReady);
-            }
-            Err(err) => return Err(err),
-        };
+        let block = self.chain_store.get_block(&block_hash)?;
         if !block.is_spice_block() {
             let context = self.boundary_witness_validation_context(block)?;
             return Ok(WitnessProcessingReadiness::Ready(context));
@@ -497,14 +497,14 @@ impl SpiceChunkValidatorActor {
         }))
     }
 
-    fn process_waiting_for_block(
+    fn process_witnesses_awaiting_parent_results(
         &mut self,
         block: Arc<Block>,
         signer: Arc<ValidatorSigner>,
     ) -> Result<(), Error> {
         let block_hash = *block.header().hash();
 
-        let Some(witnesses) = self.waiting_for_block.remove(&block_hash) else {
+        let Some(mut waiting) = self.pending.take_waiting(&block_hash) else {
             return Ok(());
         };
 
@@ -516,13 +516,12 @@ impl SpiceChunkValidatorActor {
             tracing::debug!(
                 target: "spice_chunk_validator",
                 ?prev_hash,
-                "process_waiting_for_block: new block is available, but some of the prev block execution results are still missing");
-            self.waiting_for_block.insert(block_hash, witnesses);
+                "process_witnesses_awaiting_parent_results: new block is available, but some of the prev block execution results are still missing");
+            self.requeue(waiting);
             return Ok(());
         };
 
-        let mut unready_witnesses = Vec::new();
-        for msg in witnesses {
+        for msg in std::mem::take(&mut waiting.witnesses) {
             let shard_id = msg.witness.chunk_id().shard_id;
             if block.is_spice_block() {
                 match self.core_reader.prev_validator_proposals(prev_block.hash(), shard_id) {
@@ -534,7 +533,7 @@ impl SpiceChunkValidatorActor {
                             chunk_id=?msg.witness.chunk_id(),
                             ?err,
                             "witness not ready; missing execution results for validator proposals");
-                        unready_witnesses.push(msg);
+                        waiting.witnesses.push(msg);
                         continue;
                     }
                 };
@@ -555,18 +554,41 @@ impl SpiceChunkValidatorActor {
             }
         }
 
-        self.requeue_waiting_witnesses(&block_hash, unready_witnesses);
+        self.requeue(waiting);
         Ok(())
     }
 
-    fn requeue_waiting_witnesses(
-        &mut self,
-        block_hash: &CryptoHash,
-        witnesses: Vec<SpiceChunkStateWitnessMessage>,
-    ) {
-        if !witnesses.is_empty() {
-            self.waiting_for_block.entry(*block_hash).or_default().extend(witnesses);
+    /// Keeps the witnesses of `waiting` until the execution results of their block's parent are
+    /// stored, unless their block is off the canonical chain at or below the final head.
+    fn requeue(&mut self, waiting: WaitingWitnesses) {
+        let chunk_ids: Vec<SpiceChunkId> =
+            waiting.witnesses.iter().map(|msg| msg.witness.chunk_id().clone()).collect();
+        match self.pending.requeue(waiting) {
+            Ok(Admission::Admitted(())) => {}
+            Ok(Admission::FinalFork) => {
+                tracing::debug!(target: "spice_chunk_validator", ?chunk_ids, "dropping waiting witnesses of a fork at or below the final head");
+            }
+            Err(err) => {
+                tracing::error!(target: "spice_chunk_validator", ?err, ?chunk_ids, "dropping waiting witnesses: failed to read the canonical chain");
+            }
         }
+    }
+
+    /// Keeps `witness`, whose block is at `height`, until the execution results of its block's
+    /// parent are stored, unless its block is off the canonical chain at or below the final head.
+    fn wait_for_parent_results(
+        &mut self,
+        height: BlockHeight,
+        witness: SpiceChunkStateWitnessMessage,
+    ) -> Result<(), Error> {
+        let chunk_id = witness.witness.chunk_id().clone();
+        match self.pending.wait_for_parent_results(height, witness)? {
+            Admission::Admitted(()) => {}
+            Admission::FinalFork => {
+                tracing::debug!(target: "spice_chunk_validator", ?chunk_id, "dropping a witness of a fork at or below the final head");
+            }
+        }
+        Ok(())
     }
 
     fn validate_state_witness_and_send_endorsements(
@@ -651,31 +673,51 @@ impl SpiceChunkValidatorActor {
         accesses: Authenticated<ContractAccesses>,
     ) -> Result<(), Error> {
         let chunk_id = accesses.payload().chunk.clone();
-        let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
         let Some(signer) = self.validator_signer.get() else {
             tracing::debug!(target: "spice_chunk_validator", ?chunk_id, "received contract accesses but this is not a validator node");
             return Ok(());
         };
+        if self.pending.peek(&chunk_id).is_some_and(PartialChunkData::accesses_received) {
+            return Ok(());
+        }
+        let header = self.chain_store.get_block_header(&chunk_id.block_hash)?;
+        if !self.validates_from_accesses(&header, &chunk_id, signer.validator_id())? {
+            tracing::debug!(target: "spice_chunk_validator", ?chunk_id, "contract accesses for a chunk this node does not validate from them");
+            return Ok(());
+        }
         if self.forget_if_endorsed(&chunk_id, signer.validator_id()) {
             return Ok(());
         }
-        if self.partial_chunk_data.peek(&chunk_id).is_some_and(PartialChunkData::accesses_received)
-        {
-            return Ok(());
-        }
-        let uncached = self.uncached_contracts(&epoch_id, &accesses.payload().hashes)?;
+        let uncached = self.uncached_contracts(header.epoch_id(), &accesses.payload().hashes)?;
         let held = self.held_code(&uncached);
-        let entry = self.partial_chunk_data_entry(&chunk_id);
+        let Some(entry) = self.partial_chunk_data_entry(&chunk_id, header.height())? else {
+            return Ok(());
+        };
         let hashes = entry.add_accesses(uncached, &held);
         self.send_needed_code(chunk_id, hashes);
         Ok(())
+    }
+
+    /// Whether accesses for `chunk_id` may open its entry: `me` is a designated validator of the
+    /// chunk that does not apply its shard itself.
+    fn validates_from_accesses(
+        &self,
+        header: &BlockHeader,
+        chunk_id: &SpiceChunkId,
+        me: &AccountId,
+    ) -> Result<bool, Error> {
+        let designated = self
+            .epoch_manager
+            .get_chunk_validator_assignments(header.epoch_id(), chunk_id.shard_id, header.height())?
+            .contains(me);
+        Ok(designated && !applies_chunk_itself(&self.shard_tracker, header, chunk_id.shard_id))
     }
 
     /// Handles contract code the data distributor fetched. Stores it for every pending chunk
     /// that misses it.
     fn handle_contract_code_delivered(&mut self, code_hash: CodeHash, code: CodeBytes) {
         let mut maybe_ready: Vec<SpiceChunkId> = Vec::new();
-        for (chunk_id, entry) in &mut self.partial_chunk_data {
+        for (chunk_id, entry) in self.pending.iter_mut() {
             if entry.store_code(&code_hash, &code) {
                 maybe_ready.push(chunk_id.clone());
             }
@@ -692,7 +734,7 @@ impl SpiceChunkValidatorActor {
         }
     }
 
-    /// Adds a witness whose block is ready as a candidate of its chunk, unless our endorsement
+    /// Adds a witness ready for validation as a candidate of its chunk, unless our endorsement
     /// exists. Takes listed code another pending chunk holds, sends the code the chunk newly
     /// misses, then submits its ready candidates.
     fn add_candidate(
@@ -715,17 +757,20 @@ impl SpiceChunkValidatorActor {
             );
             return Ok(());
         }
-        let epoch_id = self.epoch_manager.get_epoch_id(&chunk_id.block_hash)?;
+        let header = self.chain_store.get_block_header(&chunk_id.block_hash)?;
+        let epoch_id = *header.epoch_id();
         let uncached = self.uncached_contracts(&epoch_id, witness.contract_accesses())?;
         let held = self.held_code(&uncached);
-        let entry = self.partial_chunk_data_entry(&chunk_id);
+        let Some(entry) = self.partial_chunk_data_entry(&chunk_id, header.height())? else {
+            return Ok(());
+        };
         let hashes = entry.add_candidate(witness, uncached, &held);
         self.send_needed_code(chunk_id.clone(), hashes);
         debug_assert!(
             self.epoch_manager
                 .get_epoch_chunk_producers_for_shard(&epoch_id, chunk_id.shard_id)
                 .map_or(true, |producers| {
-                    let entry = self.partial_chunk_data.peek(&chunk_id);
+                    let entry = self.pending.peek(&chunk_id);
                     entry.map_or(0, |entry| entry.candidates.len()) <= producers.len()
                 }),
             "the data manager delivers one witness per decoded commitment",
@@ -734,16 +779,26 @@ impl SpiceChunkValidatorActor {
         Ok(())
     }
 
-    /// The pending data of `chunk_id`, inserted if absent. A chunk the insert evicts is no longer
-    /// needed.
-    fn partial_chunk_data_entry(&mut self, chunk_id: &SpiceChunkId) -> &mut PartialChunkData {
-        if !self.partial_chunk_data.contains(chunk_id) {
-            let evicted = self.partial_chunk_data.push(chunk_id.clone(), PartialChunkData::new());
-            if let Some((evicted, _)) = evicted {
-                self.send_code_no_longer_needed(evicted);
+    /// The pending data of `chunk_id`, whose block is at `height`, inserted if absent; `None` for a
+    /// chunk whose block is off the canonical chain at or below the final head. A chunk the insert
+    /// evicts no longer needs code.
+    fn partial_chunk_data_entry(
+        &mut self,
+        chunk_id: &SpiceChunkId,
+        height: BlockHeight,
+    ) -> Result<Option<&mut PartialChunkData>, Error> {
+        match self.pending.entry(chunk_id, height)? {
+            Admission::Admitted((entry, evicted)) => {
+                if let Some(evicted) = evicted {
+                    send_code_no_longer_needed(&self.contract_code_needs_sender, evicted);
+                }
+                Ok(Some(entry))
+            }
+            Admission::FinalFork => {
+                tracing::debug!(target: "spice_chunk_validator", ?chunk_id, "dropping a chunk of a fork at or below the final head");
+                Ok(None)
             }
         }
-        self.partial_chunk_data.get_mut(chunk_id).expect("inserted above")
     }
 
     /// Sends that `chunk_id` misses `hashes` too, unless there are none.
@@ -755,18 +810,13 @@ impl SpiceChunkValidatorActor {
         self.contract_code_needs_sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
     }
 
-    fn send_code_no_longer_needed(&self, chunk_id: SpiceChunkId) {
-        let change = CodeNeedChange::NoLongerNeeded;
-        self.contract_code_needs_sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
-    }
-
     /// Submits for validation each candidate of the chunk whose code is all here. Once our
     /// endorsement exists, drops the chunk instead.
     fn validate_ready_candidates(&mut self, chunk_id: &SpiceChunkId, signer: Arc<ValidatorSigner>) {
         if self.forget_if_endorsed(chunk_id, signer.validator_id()) {
             return;
         }
-        let Some(entry) = self.partial_chunk_data.get_mut(chunk_id) else {
+        let Some((height, entry)) = self.pending.get_mut(chunk_id) else {
             return;
         };
         let (ready, waiting): (Vec<_>, Vec<_>) = mem::take(&mut entry.candidates)
@@ -785,16 +835,20 @@ impl SpiceChunkValidatorActor {
             })
             .collect();
         for (mut witness, code) in ready {
-            // A candidate whose block is not ready, or whose readiness cannot be read, waits for
-            // the block again; it is not submitted and its code is not merged.
+            // A candidate not ready for validation, or whose readiness cannot be read, waits for
+            // its parent's execution results again; it is not submitted and its code is not
+            // merged.
             let ctx = match self.witness_processing_readiness(&witness) {
                 Ok(WitnessProcessingReadiness::Ready(ctx)) => ctx,
                 readiness => {
                     if let Err(err) = readiness {
                         tracing::error!(target: "spice_chunk_validator", ?err, ?chunk_id, "failed to check witness readiness");
                     }
-                    let msg = SpiceChunkStateWitnessMessage { witness };
-                    self.waiting_for_block.entry(chunk_id.block_hash).or_default().push(msg);
+                    if let Err(err) = self
+                        .wait_for_parent_results(height, SpiceChunkStateWitnessMessage { witness })
+                    {
+                        tracing::error!(target: "spice_chunk_validator", ?err, ?chunk_id, "dropping a candidate: failed to read the canonical chain");
+                    }
                     continue;
                 }
             };
@@ -822,21 +876,15 @@ impl SpiceChunkValidatorActor {
 
     /// Drops every witness held for the chunk and releases its code.
     fn forget(&mut self, chunk_id: &SpiceChunkId) {
-        if self.partial_chunk_data.pop(chunk_id).is_some() {
-            self.send_code_no_longer_needed(chunk_id.clone());
-        }
-        if let Entry::Occupied(mut waiting) = self.waiting_for_block.entry(chunk_id.block_hash) {
-            waiting.get_mut().retain(|msg| msg.witness.chunk_id() != chunk_id);
-            if waiting.get().is_empty() {
-                waiting.remove();
-            }
+        if self.pending.remove(chunk_id) {
+            send_code_no_longer_needed(&self.contract_code_needs_sender, chunk_id.clone());
         }
     }
 
     /// The code any pending chunk holds for `hashes`.
     fn held_code(&self, hashes: &HashSet<CodeHash>) -> HashMap<CodeHash, CodeBytes> {
         let mut held = HashMap::new();
-        for (_, entry) in &self.partial_chunk_data {
+        for (_, entry) in self.pending.iter() {
             for hash in hashes {
                 if let Some(bytes) = entry.code.get(hash) {
                     held.entry(hash.clone()).or_insert_with(|| bytes.clone());
@@ -907,4 +955,10 @@ struct WitnessValidationContext {
     prev_block: Arc<Block>,
     prev_block_execution_results: BlockExecutionResults,
     prev_validator_proposals: Vec<ValidatorStake>,
+}
+
+/// Sends that `chunk_id` no longer needs code.
+fn send_code_no_longer_needed(sender: &Sender<SpiceContractCodeNeeds>, chunk_id: SpiceChunkId) {
+    let change = CodeNeedChange::NoLongerNeeded;
+    sender.send(SpiceContractCodeNeeds { chunk: chunk_id, change });
 }

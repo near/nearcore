@@ -1,10 +1,9 @@
 use crate::metrics;
 use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
-use crate::spice::chunk_executor_actor::get_contract_accesses;
 use crate::spice::chunk_executor_actor::get_witness;
 use crate::spice::chunk_validator_actor::{
-    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived, SpiceContractCodeDelivered,
-    send_spice_chunk_endorsement,
+    SpiceChunkStateWitnessMessage, SpiceChunksCertified, SpiceContractAccessesReceived,
+    SpiceContractCodeDelivered, send_spice_chunk_endorsement,
 };
 use crate::spice::data_distributor_wire::{Rejected, WireAnswer, WireError, WireVerifier};
 #[cfg(test)]
@@ -139,6 +138,7 @@ pub struct SpiceDataDistributorActor {
     /// (via SpiceDataDistributorSenderForNetwork) but ultimately handled by the validator actor.
     contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
     contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
+    certified_chunks_validator_sender: Sender<SpiceChunksCertified>,
 
     spice_gate: SpiceMessageGate,
 
@@ -244,11 +244,8 @@ impl Handler<SpiceDistributorStateWitness> for SpiceDataDistributorActor {
     ) {
         let chunk_id = state_witness.chunk_id().clone();
 
-        // Send contract accesses to chunk validators before distributing the witness.
-        // Even when empty, this signals to validators that no contracts need to be fetched,
-        // unblocking witness validation. Sending before the witness allows validators to
-        // check their compiled contract cache and request missing contracts in parallel
-        // with witness reassembly.
+        // Send contract accesses before the witness, so the push recipients check their compiled
+        // contract cache and request missing code while the witness is reassembled.
         if let Err(err) = self.send_contract_accesses(&chunk_id, contract_accesses) {
             tracing::error!(target: "spice_data_distribution", ?err, ?chunk_id, "failed to send contract accesses");
         }
@@ -414,6 +411,7 @@ impl SpiceDataDistributorActor {
         witness_validator_sender: Sender<SpanWrapped<SpiceChunkStateWitnessMessage>>,
         contract_accesses_validator_sender: Sender<SpiceContractAccessesReceived>,
         contract_code_validator_sender: Sender<SpiceContractCodeDelivered>,
+        certified_chunks_validator_sender: Sender<SpiceChunksCertified>,
     ) -> Self {
         let data_manager = SpiceDataManager::new(
             PullConfig::default(),
@@ -446,6 +444,7 @@ impl SpiceDataDistributorActor {
             witness_validator_sender,
             contract_accesses_validator_sender,
             contract_code_validator_sender,
+            certified_chunks_validator_sender,
             spice_gate: SpiceMessageGate::default(),
             pushed_fallback_witnesses: HashSet::new(),
             #[cfg(feature = "test_features")]
@@ -747,25 +746,6 @@ impl SpiceDataDistributorActor {
                 continue;
             };
             let my_part = distribution_data.parts.swap_remove(my_producer_index);
-
-            // Sent before the witness for the same reason as in the initial distribution: the
-            // recipient can check its compiled contract cache while the parts arrive.
-            // Witness GC deletes the accesses together with the witness, possibly after we read it.
-            let Some(accesses) = get_contract_accesses(
-                self.chain_store.store_ref(),
-                &chunk_id.block_hash,
-                chunk_id.shard_id,
-            ) else {
-                tracing::debug!(target: "spice_data_distribution", ?data_id, "witness garbage collected - not pushing it");
-                continue;
-            };
-            let accesses_msg = SpiceChunkContractAccesses::new(chunk_id.clone(), accesses, &signer);
-            self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
-                NetworkRequests::SpiceChunkContractAccesses(
-                    recipients.iter().cloned().collect(),
-                    accesses_msg,
-                ),
-            ));
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpicePartialData {
                     partial_data: SpicePartialData::new(
@@ -927,8 +907,8 @@ impl SpiceDataDistributorActor {
         Ok(())
     }
 
-    /// Sends contract accesses (code hashes) to chunk validators so they can check their
-    /// compiled contract cache and request any missing contracts.
+    /// Sends contract accesses (code hashes) to the chunk's witness push recipients so they can
+    /// check their compiled contract cache and request any missing contracts.
     fn send_contract_accesses(
         &self,
         chunk_id: &SpiceChunkId,
@@ -938,18 +918,9 @@ impl SpiceDataDistributorActor {
             return Err(Error::Other("trying to send contract accesses without validator_signer"));
         };
 
-        let block = self.chain_store.get_block(&chunk_id.block_hash)?;
-        let epoch_id = block.header().epoch_id();
-        let validator_assignments = self.epoch_manager.get_chunk_validator_assignments(
-            epoch_id,
-            chunk_id.shard_id,
-            block.header().height(),
-        )?;
-        let targets: Vec<AccountId> = validator_assignments
-            .ordered_chunk_validators()
-            .into_iter()
-            .filter(|v| v != signer.validator_id())
-            .collect();
+        let witness_id = CodedId::Witness(chunk_id.clone());
+        let targets: Vec<AccountId> =
+            self.data_server.push_recipients(&witness_id)?.into_iter().collect();
 
         let accesses_msg =
             SpiceChunkContractAccesses::new(chunk_id.clone(), contract_accesses, &signer);
@@ -1000,12 +971,13 @@ impl SpiceDataDistributorActor {
     }
 
     /// Counts the faults of parked messages' senders, sends the pull requests the data manager
-    /// issued, hands the chunk validator the accesses it released, and delivers the data it
-    /// decoded.
+    /// issued, hands the chunk validator the accesses it released, delivers the data it decoded,
+    /// and then tells the chunk validator which chunks the block certifies.
     fn handle_data_manager_output(&self, output: ProcessedBlockOutput) {
         let ProcessedBlockOutput {
             pull_requests,
             handed_over: ParkedOutput { decoded, producer_accesses, sender_faults },
+            certified_chunks,
         } = output;
         for ParkedSenderFault { message, sender, fault } in sender_faults {
             let kind = match &message {
@@ -1021,6 +993,10 @@ impl SpiceDataDistributorActor {
         }
         for data in decoded {
             self.deliver_decoded(data);
+        }
+        if !certified_chunks.is_empty() {
+            self.certified_chunks_validator_sender
+                .send(SpiceChunksCertified { chunks: certified_chunks });
         }
     }
 }

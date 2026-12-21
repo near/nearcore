@@ -152,18 +152,8 @@ impl SpiceDataServer {
         id: &CodedId,
         data: &SpiceData,
     ) -> Result<Push, PushError> {
-        let header = self.chain_store.get_block_header(id.block_hash())?;
-        let epoch_info =
-            self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
-        let shard_layout =
-            self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())?;
-        let recipients = self
-            .policies
-            .recipients(id)?
-            .into_iter()
-            .filter(|account| !producers.contains(account))
-            .collect();
+        let producers = self.producers(id)?;
+        let recipients = self.recipients_less(id, &producers)?;
         let own_ordinal = producers
             .iter()
             .position(|producer| producer == me)
@@ -171,6 +161,34 @@ impl SpiceDataServer {
         let EncodedData { commitment, mut parts } =
             encode(&self.encoders.entry(producers.len()), id, data)?;
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
+    }
+
+    /// The nodes `id`'s data is pushed to: its recipients less its producers, who produce the
+    /// data themselves.
+    pub(crate) fn push_recipients(&self, id: &CodedId) -> Result<HashSet<AccountId>, Error> {
+        let producers = self.producers(id)?;
+        self.recipients_less(id, &producers)
+    }
+
+    /// The producers of `id`, in the parts' encoding order.
+    fn producers(&self, id: &CodedId) -> Result<Vec<AccountId>, Error> {
+        let header = self.chain_store.get_block_header(id.block_hash())?;
+        let epoch_info = self.epoch_manager.get_epoch_info(header.epoch_id())?;
+        let shard_layout = self.epoch_manager.get_shard_layout(header.epoch_id())?;
+        producers_in_epoch(&epoch_info, &shard_layout, id.producing_chunk())
+    }
+
+    fn recipients_less(
+        &self,
+        id: &CodedId,
+        producers: &[AccountId],
+    ) -> Result<HashSet<AccountId>, Error> {
+        Ok(self
+            .policies
+            .recipients(id)?
+            .into_iter()
+            .filter(|account| !producers.contains(account))
+            .collect())
     }
 
     /// What `me` sends for `item` at `now`: the requested parts of coded data, re-encoded from the

@@ -306,6 +306,7 @@ fn spawn_spice_actors(
         spice_chunk_validator_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
     );
     let spice_data_distributor_addr = actor_system.spawn_tokio_actor(spice_data_distributor_actor);
     spice_data_distributor_adapter.bind(spice_data_distributor_addr);
@@ -315,7 +316,7 @@ fn spawn_spice_actors(
         chain_genesis,
         runtime.clone(),
         epoch_manager.clone(),
-        shard_tracker,
+        shard_tracker.clone(),
         network_adapter.clone(),
         validator_signer.clone(),
         {
@@ -336,6 +337,7 @@ fn spawn_spice_actors(
         chain_genesis,
         runtime,
         epoch_manager,
+        shard_tracker,
         network_adapter,
         validator_signer,
         spice_core_writer_adapter.as_sender(),

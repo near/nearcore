@@ -475,6 +475,7 @@ pub fn setup_client(
         spice_chunk_validator_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
         spice_chunk_validator_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
     );
 
     let chunk_executor_actor = ChunkExecutorActor::new(
@@ -512,6 +513,7 @@ pub fn setup_client(
         &chain_genesis,
         runtime_adapter.clone(),
         epoch_manager.clone(),
+        shard_tracker.clone(),
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
         spice_core_writer_adapter.as_sender(),
