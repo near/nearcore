@@ -29,7 +29,6 @@ use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::trie_store::TrieStoreAdapter;
-use std::collections::HashSet;
 use std::num::NonZero;
 use std::sync::Arc;
 
@@ -79,20 +78,9 @@ pub(crate) fn store_code(
     trie_update.commit();
 }
 
-pub(crate) fn save_witness_and_contract_accesses(
-    chain_store: &ChainStoreAdapter,
-    block_hash: &CryptoHash,
-    shard_id: ShardId,
-    witness: &SpiceChunkStateWitness,
-    contract_accesses: &HashSet<CodeHash>,
-) {
+pub(crate) fn save_witness(chain_store: &ChainStoreAdapter, witness: &SpiceChunkStateWitness) {
     let mut store_update = chain_store.chunk_store().store_update();
-    store_update.set_witness_and_contract_accesses(
-        block_hash,
-        shard_id,
-        witness,
-        contract_accesses,
-    );
+    store_update.set_witness(witness);
     store_update.commit();
 }
 

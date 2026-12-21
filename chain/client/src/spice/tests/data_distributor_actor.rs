@@ -12,8 +12,7 @@ use crate::spice::data_manager::{
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, coded_wire_id,
-    pre_spice_boundary_genesis, save_and_record_block, save_witness_and_contract_accesses,
-    store_code,
+    pre_spice_boundary_genesis, save_and_record_block, save_witness, store_code,
 };
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
@@ -2558,13 +2557,7 @@ fn test_handling_data_request_with_witness_in_store() {
     let recipient_chain = new_chain(&chain, &genesis);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
@@ -2670,13 +2663,7 @@ fn test_handling_batched_data_request() {
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     // The witness shard is the receipt proof's source shard, so one producer holds both.
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
@@ -2729,13 +2716,7 @@ fn test_handling_batched_data_request_serves_available_entries() {
     let receipt_proof = new_test_receipt_proof(&block);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let witness_producers = witness_producer_accounts(&chain, &block, &state_witness);
@@ -2788,13 +2769,7 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let witness_producers = witness_producer_accounts(&chain, &block, &state_witness);
@@ -2842,13 +2817,7 @@ fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
     let producer = producers.swap_remove(0);
@@ -2881,13 +2850,7 @@ fn test_handling_data_request_with_no_entries() {
     let block = latest_block(&chain);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
     let producer = witness_producer_accounts(&chain, &block, &state_witness).swap_remove(0);
     let (_incoming_data, requester) = witness_incoming_data(&chain, &block);
 
@@ -2984,19 +2947,21 @@ fn test_contract_accesses_served_from_store_on_catchup() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
 
-    let state_witness = new_test_witness(&block);
+    let contract_accesses: HashSet<CodeHash> =
+        HashSet::from([CodeHash(hash(&[1])), CodeHash(hash(&[2]))]);
+    let state_witness = SpiceChunkStateWitness::new(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: block.chunks()[0].shard_id() },
+        PartialState::TrieValues(vec![]),
+        HashMap::new(),
+        CryptoHash::default(),
+        vec![],
+        contract_accesses.iter().cloned().collect(),
+        None,
+    );
 
     // Persist witness and contract accesses to the store (simulating what the executor does),
     // but do NOT send them through the actor (so the in-memory cache stays empty).
-    let contract_accesses: HashSet<CodeHash> =
-        HashSet::from([CodeHash(hash(&[1])), CodeHash(hash(&[2]))]);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &contract_accesses,
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
@@ -3041,13 +3006,7 @@ fn test_handling_data_request_with_contract_accesses_garbage_collected() {
 
     let state_witness = new_test_witness(&block);
     let shard_id = state_witness.chunk_id().shard_id;
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
     let mut store_update = chain.chain_store().store().store_update();
     store_update
         .delete(DBCol::contract_accesses(), &get_contract_accesses_key(block.hash(), shard_id));
@@ -3319,13 +3278,7 @@ fn save_test_witness_for_chunk(chain: &Chain, chunk_id: &SpiceChunkId) -> SpiceC
     let chunk_header =
         chunks.iter_raw().find(|chunk| chunk.shard_id() == chunk_id.shard_id).unwrap();
     let witness = new_test_witness_for_chunk(&block, chunk_header);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        chunk_id.shard_id,
-        &witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &witness);
     witness
 }
 
@@ -3449,13 +3402,7 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
         BTreeSet::new(),
         None,
     );
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        &chunk_id.block_hash,
-        shard_id,
-        &oversized_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &oversized_witness);
 
     let head_block = latest_block(&chain);
     let producer = chain
@@ -3697,13 +3644,7 @@ fn test_handling_batched_data_request_gates_entries_separately() {
     let block = latest_block(&chain);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     // A pre-spice header, taken from a pre-spice genesis, plus an epoch record for its hash
     // as the next block after the head. The gate reads both to rule out the last pre-spice

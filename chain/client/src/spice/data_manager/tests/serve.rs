@@ -31,7 +31,7 @@ fn stored_items(chain: &Chain, block: &Block) -> [(CodedId, u64); 2] {
     let proof = receipt_data(0, 1);
     save_proof(chain, block, &proof);
     let witness = witness_data(block, 0);
-    save_witness(chain, block, &witness);
+    save_witness(chain, &witness);
     let part_length = |data: &SpiceData| {
         reed_solomon_part_length(borsh::object_length(data).unwrap(), DATA_PARTS) as u64
     };
@@ -285,7 +285,7 @@ fn a_producer_serves_the_requested_parts_of_its_stored_witness_under_the_pushed_
     let (chain, blocks) = chain_with_blocks(1);
     let id = witness_id(&blocks[0], 0);
     let data = witness_data(&blocks[0], 0);
-    save_witness(&chain, &blocks[0], &data);
+    save_witness(&chain, &data);
     let mut server = test_server(&chain);
     let me = &producers()[0];
 

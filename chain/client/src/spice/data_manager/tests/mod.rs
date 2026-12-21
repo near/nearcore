@@ -3,7 +3,7 @@ use super::request::Requester;
 use super::serve_budget::BudgetConfig;
 use super::*;
 use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
-use crate::spice::tests::{coded_wire_id, save_witness_and_contract_accesses};
+use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
 use near_async::time::{Clock, FakeClock, Instant};
 use near_chain::test_utils::{get_chain_with_genesis, process_block_sync};
@@ -385,16 +385,9 @@ fn witness_data_for(chunk_id: SpiceChunkId) -> SpiceData {
     )))
 }
 
-fn save_witness(chain: &Chain, block: &Block, data: &SpiceData) {
+fn save_witness(chain: &Chain, data: &SpiceData) {
     let SpiceData::StateWitness(witness) = data else { panic!("not a witness") };
-    let shard_id = witness.chunk_id().shard_id;
-    save_witness_and_contract_accesses(
-        &chain.chain_store.store().chain_store(),
-        block.hash(),
-        shard_id,
-        witness,
-        &HashSet::new(),
-    );
+    crate::spice::tests::save_witness(&chain.chain_store.store().chain_store(), witness);
 }
 
 fn witness_id(block: &Block, shard: u64) -> CodedId {
