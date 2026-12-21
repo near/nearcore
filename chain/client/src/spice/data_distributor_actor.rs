@@ -730,7 +730,7 @@ impl SpiceDataDistributorActor {
                     continue;
                 }
             };
-            let Some(mut distribution_data) = distribution_data else {
+            let Some((mut distribution_data, accesses)) = distribution_data else {
                 if is_fallback_only_chunk(
                     self.epoch_manager.as_ref(),
                     chunk_block.header(),
@@ -748,15 +748,6 @@ impl SpiceDataDistributorActor {
 
             // Sent before the witness for the same reason as in the initial distribution: the
             // recipient can check its compiled contract cache while the parts arrive.
-            // Witness GC deletes the accesses together with the witness, possibly after we read it.
-            let Some(accesses) = self
-                .chain_store
-                .chunk_store()
-                .get_contract_accesses(&chunk_id.block_hash, chunk_id.shard_id)
-            else {
-                tracing::debug!(target: "spice_data_distribution", ?data_id, "witness garbage collected - not pushing it");
-                continue;
-            };
             let accesses_msg = SpiceChunkContractAccesses::new(chunk_id.clone(), accesses, &signer);
             self.network_adapter.send(PeerManagerMessageRequest::NetworkRequests(
                 NetworkRequests::SpiceChunkContractAccesses(
@@ -822,15 +813,17 @@ impl SpiceDataDistributorActor {
         &mut self,
         chunk_id: &SpiceChunkId,
         producers_count: usize,
-    ) -> Result<Option<EncodedData>, EncodedLengthTooLarge> {
+    ) -> Result<Option<(EncodedData, HashSet<CodeHash>)>, EncodedLengthTooLarge> {
         let Some(witness) =
             self.chain_store.chunk_store().get_witness(&chunk_id.block_hash, chunk_id.shard_id)
         else {
             return Ok(None);
         };
+        let accesses = witness.contract_accesses().iter().cloned().collect();
         let data = SpiceData::StateWitness(Box::new(witness));
         let id = CodedId::Witness(chunk_id.clone());
-        encode(&self.rs_encoders.entry(producers_count), &id, &data).map(Some)
+        encode(&self.rs_encoders.entry(producers_count), &id, &data)
+            .map(|encoded| Some((encoded, accesses)))
     }
 
     fn handle_data_request(&mut self, request: SpiceDataRequest) -> Result<(), Error> {

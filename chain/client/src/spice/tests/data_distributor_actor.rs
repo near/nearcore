@@ -3423,35 +3423,6 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
 }
 
-/// Witness GC can delete the contract accesses after the witness was read for the push. The chunk
-/// is then skipped instead of panicking.
-#[spice_only_test]
-fn test_witness_is_not_pushed_with_contract_accesses_garbage_collected() {
-    // More validators than mandates per shard, so some are outside every chunk's designated set.
-    let (_genesis, mut chain) = setup(2, 100);
-    let shard_id = witness_shard_id(&latest_block(&chain));
-    let chunk_id = grow_chain_until_fallback_opens(&mut chain, shard_id);
-    save_test_witness_for_chunk(&chain, &chunk_id);
-    let mut store_update = chain.chain_store().store().store_update();
-    store_update.delete(
-        DBCol::contract_accesses(),
-        &get_contract_accesses_key(&chunk_id.block_hash, shard_id),
-    );
-    store_update.commit();
-
-    let head_block = latest_block(&chain);
-    let producer = chain
-        .epoch_manager
-        .get_epoch_chunk_producers_for_shard(head_block.header().epoch_id(), shard_id)
-        .unwrap()
-        .swap_remove(0);
-
-    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
-    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
-    actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
-    assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
-}
-
 #[spice_only_test]
 fn test_fallback_only_witness_is_pushed_on_the_block_after_the_witness_is_saved() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
