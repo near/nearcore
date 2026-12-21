@@ -406,11 +406,7 @@ fn simulate_single_outgoing_message(actors: &mut [TestActor], message: &Outgoing
             for receipt_proof in receipt_proofs {
                 actors.iter_mut().for_each(|actor| {
                     if actor.actor.validator_signer.get().is_some() {
-                        let id = ReceiptProofId::new(
-                            *block_hash,
-                            receipt_proof.1.from_shard_id,
-                            receipt_proof.1.to_shard_id,
-                        );
+                        let id = ReceiptProofId::from_shard_proof(*block_hash, &receipt_proof.1);
                         actor.handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
                             id,
                             receipt_proof: receipt_proof.clone(),
@@ -1124,7 +1120,7 @@ fn test_a_valid_network_receipt_is_saved() {
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
     let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
     assert!(!store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
 
@@ -1152,7 +1148,7 @@ fn test_an_invalid_network_receipt_is_dropped() {
         PROTOCOL_VERSION,
     ));
     let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
 
@@ -1179,7 +1175,7 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
     let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
 
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
@@ -1213,8 +1209,7 @@ fn test_a_receipt_for_an_untracked_shard_is_dropped() {
 
     let to_shard_id = untracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
 
@@ -1234,9 +1229,9 @@ fn test_a_receipt_buffered_below_the_shard_final_execution_head_is_dropped() {
     }
     let to_shard_id = tracked_shard(&actors[0], &fork_block);
     let from_shard_id = untracked_shard(&actors[0], &fork_block);
-    let id = ReceiptProofId::new(*fork_block.hash(), from_shard_id, to_shard_id);
     let receipt_proof =
         ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] });
+    let id = ReceiptProofId::from_shard_proof(*fork_block.hash(), &receipt_proof.1);
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 

@@ -1,7 +1,6 @@
 use super::*;
 use crate::spice::data_manager::certification;
 use crate::spice::data_manager::serve::PRIORITY_HEIGHTS_BELOW_CUTOFF;
-use crate::spice::tests::store_code;
 use near_async::time::Duration;
 use near_chain::test_utils::{
     get_chain_with_genesis_and_epoch_config_store, get_chain_with_num_shards,
@@ -13,7 +12,7 @@ use near_chain_configs::test_genesis::{
 use near_chain_configs::{GCConfig, MIN_GC_NUM_EPOCHS_TO_KEEP};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
-use near_primitives::utils::{get_contract_accesses_key, get_witnesses_key};
+use near_primitives::utils::get_witnesses_key;
 use near_store::DBCol;
 use num_rational::Rational32;
 
@@ -713,7 +712,16 @@ fn a_served_witness_carries_the_contract_code_its_chunk_accessed() {
     let (chain, blocks) = chain_with_blocks(1);
     let [_, (id, _)] = stored_items(&chain, &blocks[0]);
     let CodedId::Witness(chunk) = &id else { panic!("not a witness") };
-    store_code(&chain, chunk, &[b"accessed code"], &[]);
+    let witness = SpiceChunkStateWitness::new(
+        chunk.clone(),
+        PartialState::TrieValues(Vec::new()),
+        HashMap::new(),
+        CryptoHash::default(),
+        Vec::new(),
+        BTreeSet::from([CodeHash(hash(b"accessed code"))]),
+        None,
+    );
+    save_witness(&chain, &SpiceData::StateWitness(Box::new(witness)));
     let mut server = test_server(&chain);
 
     for requester in [Requester::Verified(validator()), unverified()] {
@@ -728,31 +736,6 @@ fn a_served_witness_carries_the_contract_code_its_chunk_accessed() {
             "{requester:?}"
         );
     }
-}
-
-#[spice_only_test]
-fn a_witness_whose_contract_accesses_were_collected_is_not_stored_and_charges_nothing() {
-    let (chain, blocks) = chain_with_blocks(1);
-    let [(proof, _), (witness, _)] = stored_items(&chain, &blocks[0]);
-    let CodedId::Witness(chunk) = &witness else { panic!("not a witness") };
-    let mut update = chain.chain_store.store().store_update();
-    update.delete(
-        DBCol::contract_accesses(),
-        &get_contract_accesses_key(&chunk.block_hash, chunk.shard_id),
-    );
-    update.commit();
-    let mut server = server_with_background_budget(&chain, 0, 1);
-    let now = test_now();
-
-    let verified = serve_all_at(&mut server, &Requester::Verified(validator()), &witness, now);
-    let unverified_witness = serve_all_at(&mut server, &unverified(), &witness, now);
-    let unverified_proof = serve_all_at(&mut server, &unverified(), &proof, now);
-
-    assert_matches!(verified, Ok(ServeOutcome::NotStored));
-    assert_matches!(unverified_witness, Ok(ServeOutcome::NotStored));
-    assert_eq!(server.served_bytes().len(), 0);
-    // The one byte of the unverified budget is still there.
-    assert_matches!(unverified_proof, Ok(ServeOutcome::Served(ServedData::Coded { .. })));
 }
 
 #[spice_only_test]

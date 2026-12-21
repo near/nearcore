@@ -223,11 +223,8 @@ impl Handler<SpiceDistributorOutgoingReceipts> for SpiceDataDistributorActor {
         }: SpiceDistributorOutgoingReceipts,
     ) {
         for proof in receipt_proofs {
-            let data_id = CodedId::ReceiptProof(ReceiptProofId::new(
-                block_hash,
-                proof.1.from_shard_id,
-                proof.1.to_shard_id,
-            ));
+            let data_id =
+                CodedId::ReceiptProof(ReceiptProofId::from_shard_proof(block_hash, &proof.1));
             if let Err(err) = self.push_data(&data_id, &SpiceData::ReceiptProof(proof)) {
                 tracing::error!(target: "spice_data_distribution", ?err, ?data_id, "failed to distribute receipt proof");
             }
