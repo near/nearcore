@@ -1,7 +1,6 @@
-use crate::spice::chunk_executor_actor::ExecutorApplyChunksDone;
-use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use crate::spice::chunk_executor_actor::{
-    CatchupFinished, ChunkExecutorActor, is_descendant_of_final_execution_head,
+    CatchupFinished, ChunkExecutorActor, ExecutorApplyChunksDone,
+    ExecutorIncomingUnverifiedReceipts, is_descendant_of_final_execution_head,
 };
 use crate::spice::data_distributor_actor::SpiceDataDistributorAdapter;
 use crate::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
