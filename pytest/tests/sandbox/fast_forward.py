@@ -36,8 +36,6 @@ nodes = start_cluster(1, 0, 1, CONFIG, [["epoch_length", EPOCH_LENGTH]], {})
 
 
 def assert_final_reached(target):
-    # sandbox_fast_forward returns only once the final block reaches the target,
-    # so `finality: final` queries already see the fast-forwarded chain.
     final_height = nodes[0].json_rpc(
         "block", {"finality": "final"})['result']['header']['height']
     assert final_height >= target, (final_height, target)
