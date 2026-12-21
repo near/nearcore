@@ -10,7 +10,7 @@ use near_primitives::views::{
     AccessKeyPermissionView, ChunkTransactionView, ExecutionOutcomeWithIdView, ExecutionStatusView,
     SignedTransactionView,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::string::ToString;
 
@@ -320,8 +320,9 @@ async fn get_predecessor_id_from_receipt_hash(
     Some(receipt_view?.predecessor_id)
 }
 
-/// Sorted by identifier so that `/block` returns transactions in a deterministic order.
-type RosettaTransactionsMap = std::collections::BTreeMap<String, crate::models::Transaction>;
+/// Sorted by identifier string so that `/block` returns transactions in a deterministic order:
+/// block events, then `receipt:<hash>`, then `tx:<hash>`. This is not the execution order.
+type RosettaTransactionsMap = BTreeMap<String, crate::models::Transaction>;
 
 pub(crate) struct RosettaTransactions<'a> {
     exec_to_rx: ExecutionToReceipts,

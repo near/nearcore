@@ -879,16 +879,18 @@ pub async fn test_block_transactions_are_sorted_by_identifier(
     runtime_config: &RuntimeConfigView,
 ) {
     let account_id: AccountId = "alice.near".parse().unwrap();
-    let receipt_count: u8 = 20;
-    let accounts_changes = (1..=receipt_count)
-        .map(|index| near_primitives::views::StateChangeWithCauseView {
+    let receipt_hashes: Vec<_> = (1..=20u8).map(|index| CryptoHash::hash_bytes(&[index])).collect();
+    let accounts_changes = receipt_hashes
+        .iter()
+        .zip(1..)
+        .map(|(receipt_hash, amount_in_near)| near_primitives::views::StateChangeWithCauseView {
             cause: near_primitives::views::StateChangeCauseView::ReceiptProcessing {
-                receipt_hash: CryptoHash::hash_bytes(&[index]),
+                receipt_hash: *receipt_hash,
             },
             value: near_primitives::views::StateChangeValueView::AccountUpdate {
                 account_id: account_id.clone(),
                 account: AccountView {
-                    amount: Balance::from_near(index.into()),
+                    amount: Balance::from_near(amount_in_near),
                     code_hash: CryptoHash::default(),
                     locked: Balance::ZERO,
                     storage_paid_at: 0,
@@ -916,6 +918,8 @@ pub async fn test_block_transactions_are_sorted_by_identifier(
     .unwrap();
     let identifiers: Vec<_> =
         transactions.into_values().map(|tx| tx.transaction_identifier.hash).collect();
-    assert_eq!(identifiers.len(), usize::from(receipt_count));
-    assert!(identifiers.is_sorted(), "{identifiers:?}");
+    let mut expected_identifiers: Vec<_> =
+        receipt_hashes.iter().map(|receipt_hash| format!("receipt:{receipt_hash}")).collect();
+    expected_identifiers.sort();
+    assert_eq!(identifiers, expected_identifiers);
 }
