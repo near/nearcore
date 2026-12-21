@@ -308,11 +308,10 @@ impl ChainStoreAdapter {
 
     pub fn get_receipt_proof(
         &self,
-        block_hash: &CryptoHash,
+        source: &SpiceChunkId,
         to_shard_id: ShardId,
-        from_shard_id: ShardId,
     ) -> Option<ReceiptProof> {
-        let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
+        let key = get_receipt_proof_key(&source.block_hash, source.shard_id, to_shard_id);
         self.store.get_ser(DBCol::receipt_proofs(), &key)
     }
 
@@ -328,13 +327,8 @@ impl ChainStoreAdapter {
             .collect()
     }
 
-    pub fn receipt_proof_exists(
-        &self,
-        block_hash: &CryptoHash,
-        to_shard_id: ShardId,
-        from_shard_id: ShardId,
-    ) -> bool {
-        let key = get_receipt_proof_key(block_hash, from_shard_id, to_shard_id);
+    pub fn receipt_proof_exists(&self, source: &SpiceChunkId, to_shard_id: ShardId) -> bool {
+        let key = get_receipt_proof_key(&source.block_hash, source.shard_id, to_shard_id);
         self.store.exists(DBCol::receipt_proofs(), &key)
     }
 

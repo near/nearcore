@@ -460,7 +460,8 @@ impl PerShardChunkExecutor {
         source_shard_layout
             .shard_ids()
             .filter_map(|from_shard_id| {
-                self.chain_store.get_receipt_proof(block_hash, to_shard_id, from_shard_id)
+                let source = SpiceChunkId { block_hash: *block_hash, shard_id: from_shard_id };
+                self.chain_store.get_receipt_proof(&source, to_shard_id)
             })
             .collect()
     }

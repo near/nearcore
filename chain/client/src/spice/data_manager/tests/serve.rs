@@ -401,11 +401,8 @@ fn a_proof_from_an_epochs_first_block_is_served_through_the_next_epoch_until_gc_
 
     let max_height =
         proof_block.header().height() + (MIN_GC_NUM_EPOCHS_TO_KEEP + 1) * chain.epoch_length;
-    while chain.chain_store.receipt_proof_exists(
-        proof_block.hash(),
-        ShardId::new(1),
-        ShardId::new(0),
-    ) {
+    let source = SpiceChunkId { block_hash: *proof_block.hash(), shard_id: ShardId::new(0) };
+    while chain.chain_store.receipt_proof_exists(&source, ShardId::new(1)) {
         assert!(block.header().height() < max_height, "gc never collected the proof");
         block = produce_spice_block_certifying_parent(&mut chain, &block);
         set_final_execution_head(&chain.chain_store.store(), &block);

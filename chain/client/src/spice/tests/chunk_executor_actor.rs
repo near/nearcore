@@ -1119,14 +1119,16 @@ fn test_a_valid_network_receipt_is_saved() {
     // path can put it in this actor's store.
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
     let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
-    assert!(!store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
-    assert!(store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
 #[spice_only_test]
@@ -1147,13 +1149,15 @@ fn test_an_invalid_network_receipt_is_dropped() {
         Balance::from_near(1),
         PROTOCOL_VERSION,
     ));
-    let from_shard_id = receipt_proof.1.from_shard_id;
     let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     let store = actors[0].chain.chain_store.store();
-    assert!(!store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     // Nothing is buffered for a later retry either.
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
 }
@@ -1174,14 +1178,16 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
     let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     // Buffered, not dropped: the source block's execution results are not in yet.
-    assert!(!store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 
     actors[0].handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
@@ -1189,7 +1195,7 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     record_endorsements(&mut actors, &block);
     actors[0].handle_with_internal_events(ExecutionResultEndorsed { block_hash: *block.hash() });
 
-    assert!(store.chain_store().receipt_proof_exists(block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
 /// A receipt for a shard this node does not track is dropped, not buffered: an early
@@ -2216,9 +2222,8 @@ impl BoundaryActor {
             for to_shard_id in self.shard_layout.shard_ids() {
                 assert_eq!(
                     store.chain_store().receipt_proof_exists(
-                        &block_hash,
-                        to_shard_id,
-                        from_shard_id
+                        &SpiceChunkId { block_hash, shard_id: from_shard_id },
+                        to_shard_id
                     ),
                     expected,
                     "receipt proof {from_shard_id} -> {to_shard_id} at last pre-spice block {block_hash}",

@@ -36,6 +36,6 @@ impl ReceiptProofServePolicy {
         id: &ReceiptProofId,
     ) -> Option<ReceiptProof> {
         let ReceiptProofId { source, to_shard } = id;
-        self.chain_store.get_receipt_proof(&source.block_hash, *to_shard, source.shard_id)
+        self.chain_store.get_receipt_proof(source, *to_shard)
     }
 }

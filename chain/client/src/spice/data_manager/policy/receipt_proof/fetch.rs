@@ -92,7 +92,7 @@ pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<Bl
 
 /// Whether the proof from `source` into `to_shard` is persisted.
 pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -> bool {
-    store.chain_store().receipt_proof_exists(&source.block_hash, to_shard, source.shard_id)
+    store.chain_store().receipt_proof_exists(source, to_shard)
 }
 
 /// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
