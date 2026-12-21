@@ -147,9 +147,14 @@ pub(crate) fn made_pullable_by(
 
 /// The witnesses whose chunks `block` certifies.
 pub(crate) fn certified_by(block: &Block) -> Vec<CodedId> {
+    certified_chunks(block).into_iter().map(CodedId::Witness).collect()
+}
+
+/// The chunks `block` certifies.
+pub(crate) fn certified_chunks(block: &Block) -> Vec<SpiceChunkId> {
     block
         .spice_core_statements()
         .iter_execution_results()
-        .map(|(chunk_id, _)| CodedId::Witness(chunk_id.clone()))
+        .map(|(chunk_id, _)| chunk_id.clone())
         .collect()
 }

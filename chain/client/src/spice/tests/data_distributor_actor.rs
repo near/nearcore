@@ -2,7 +2,7 @@ use crate::spice::chunk_executor_actor::{
     ExecutorIncomingUnverifiedReceipts, save_receipt_proof, save_witness_and_contract_accesses,
 };
 use crate::spice::chunk_validator_actor::{
-    SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived,
+    SpiceChunkStateWitnessMessage, SpiceChunksCertified, SpiceContractAccessesReceived,
 };
 use crate::spice::data_distributor_actor::{
     CodeNeedChange, NeedChange, ReceiveError, SpiceContractCodeNeeds, SpiceDataDistributorActor,
@@ -97,6 +97,7 @@ use near_store::adapter::StoreUpdateAdapter;
 use near_store::{DBCol, ShardUId};
 use num_rational::Rational32;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::iter;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -142,6 +143,7 @@ enum OutgoingMessage {
     ExecutorIncomingUnverifiedReceipts(ExecutorIncomingUnverifiedReceipts),
     ChunkStateWitnessMessage(SpiceChunkStateWitnessMessage),
     ContractAccessesReceived(SpiceContractAccessesReceived),
+    ChunksCertified(SpiceChunksCertified),
 }
 
 fn latest_block(chain: &Chain) -> Arc<Block> {
@@ -339,10 +341,16 @@ impl ActorBuilder {
                         .unwrap();
                 }
             }),
-            Sender::from_fn(move |message| {
-                outgoing_sc.send(OutgoingMessage::ContractAccessesReceived(message)).unwrap();
+            Sender::from_fn({
+                let outgoing_sc = outgoing_sc.clone();
+                move |message| {
+                    outgoing_sc.send(OutgoingMessage::ContractAccessesReceived(message)).unwrap();
+                }
             }),
             Sender::from_fn(|_| {}),
+            Sender::from_fn(move |message| {
+                outgoing_sc.send(OutgoingMessage::ChunksCertified(message)).unwrap();
+            }),
         )
     }
 }
@@ -647,21 +655,15 @@ fn test_witness_is_distributed_to_all_validators_impl(
     }
 
     while let Ok(message) = producers_messages_rc.try_recv() {
-        let OutgoingMessage::NetworkRequests {
-            request: NetworkRequests::SpicePartialData { recipients: message_recipients, .. },
-            ..
-        } = message
-        else {
-            // allowed non-partial-data messages that can be received before the witness is fully reconstructed
-            assert_matches!(
-                message,
-                OutgoingMessage::NetworkRequests {
-                    request: NetworkRequests::SpiceChunkContractAccesses { .. }
-                },
-                "Unexpected message type before witness is reconstructed: {message:?}"
-            );
-
-            continue;
+        let OutgoingMessage::NetworkRequests { request } = message else {
+            panic!("Unexpected message type before witness is reconstructed: {message:?}");
+        };
+        let message_recipients: Vec<AccountId> = match request {
+            NetworkRequests::SpicePartialData { recipients, .. } => {
+                recipients.into_iter().collect()
+            }
+            NetworkRequests::SpiceChunkContractAccesses(targets, _) => targets,
+            request => panic!("Unexpected request before witness is reconstructed: {request:?}"),
         };
         assert_eq!(message_recipients.len(), recipient_accounts.len());
         let message_recipients = HashSet::from_iter(message_recipients.into_iter());
@@ -3411,6 +3413,40 @@ fn test_witness_is_pushed_when_fallback_opens() {
 }
 
 #[spice_only_test]
+fn a_fallback_witness_push_sends_no_contract_accesses() {
+    // More validators than mandates per shard, so some are outside every chunk's designated set.
+    let (_genesis, mut chain) = setup(2, 100);
+    let shard_id = witness_shard_id(&latest_block(&chain));
+    let chunk_id = grow_chain_until_fallback_opens(&mut chain, shard_id);
+    save_test_witness_for_chunk(&chain, &chunk_id);
+    let head_block = latest_block(&chain);
+    let producer = chain
+        .epoch_manager
+        .get_epoch_chunk_producers_for_shard(head_block.header().epoch_id(), shard_id)
+        .unwrap()
+        .swap_remove(0);
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
+
+    actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
+
+    let mut requests = Vec::new();
+    while let Ok(message) = outgoing_rc.try_recv() {
+        if let OutgoingMessage::NetworkRequests { request } = message {
+            requests.push(request);
+        }
+    }
+    assert!(
+        requests.iter().any(|request| matches!(request, NetworkRequests::SpicePartialData { .. }))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, NetworkRequests::SpiceChunkContractAccesses(..)))
+    );
+}
+
+#[spice_only_test]
 fn test_witness_is_pushed_only_once() {
     // More validators than mandates per shard, so some are outside every chunk's designated set.
     let (_genesis, mut chain) = setup(2, 100);
@@ -3475,35 +3511,6 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
     save_test_witness_for_chunk(&chain, &chunk_id);
     let next_block = produce_block(&mut chain, &head_block);
     actor.handle(ProcessedBlock { block_hash: *next_block.hash() });
-    assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
-}
-
-/// Witness GC can delete the contract accesses after the witness was read for the push. The chunk
-/// is then skipped instead of panicking.
-#[spice_only_test]
-fn test_witness_is_not_pushed_with_contract_accesses_garbage_collected() {
-    // More validators than mandates per shard, so some are outside every chunk's designated set.
-    let (_genesis, mut chain) = setup(2, 100);
-    let shard_id = witness_shard_id(&latest_block(&chain));
-    let chunk_id = grow_chain_until_fallback_opens(&mut chain, shard_id);
-    save_test_witness_for_chunk(&chain, &chunk_id);
-    let mut store_update = chain.chain_store().store().store_update();
-    store_update.delete(
-        DBCol::contract_accesses(),
-        &get_contract_accesses_key(&chunk_id.block_hash, shard_id),
-    );
-    store_update.commit();
-
-    let head_block = latest_block(&chain);
-    let producer = chain
-        .epoch_manager
-        .get_epoch_chunk_producers_for_shard(head_block.header().epoch_id(), shard_id)
-        .unwrap()
-        .swap_remove(0);
-
-    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
-    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
-    actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
 }
 
@@ -4113,4 +4120,44 @@ fn test_contract_accesses_for_a_block_not_known_yet_reach_the_validator_once_it_
         }
     }
     assert_eq!(received, vec![(producer, chunk)]);
+}
+
+/// The validator learns which chunks a block certifies from the data distributor, after every
+/// witness the same trigger delivers: a `ProcessedBlock` of its own could overtake deliveries in flight.
+#[spice_only_test]
+fn a_trigger_delivers_its_witnesses_before_it_reports_its_certified_chunks() {
+    let (genesis, mut chain) = setup(2, 0);
+    let block = latest_block(&chain);
+    let mut receiver_chain = new_chain(&chain, &genesis);
+    let certifier = produce_block_certifying_uncertified_chunks(&mut chain, &block);
+    let (incoming_data, recipient) = witness_incoming_data(&chain, &certifier);
+    let certified = SpiceChunkId { block_hash: *block.hash(), shard_id: witness_shard_id(&block) };
+
+    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
+    let mut actor = new_actor_for_account(outgoing_sc, &receiver_chain, &recipient);
+    actor.handle(ProcessedBlock { block_hash: *block.hash() });
+    assert!(actor.is_tracking(&CodedId::Witness(certified.clone())));
+    drain_all(&mut outgoing_rc);
+    actor.receive_data(incoming_data.data).unwrap();
+    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
+
+    process_block(&mut receiver_chain, &certifier);
+    actor.handle(ProcessedBlock { block_hash: *certifier.hash() });
+
+    let validator_messages: Vec<OutgoingMessage> = iter::from_fn(|| outgoing_rc.try_recv().ok())
+        .filter(|message| {
+            matches!(
+                message,
+                OutgoingMessage::ChunkStateWitnessMessage(_) | OutgoingMessage::ChunksCertified(_)
+            )
+        })
+        .collect();
+    let delivered = SpiceChunkId { block_hash: *certifier.hash(), shard_id: certified.shard_id };
+    assert_matches!(
+        validator_messages.as_slice(),
+        [
+            OutgoingMessage::ChunkStateWitnessMessage(witness),
+            OutgoingMessage::ChunksCertified(SpiceChunksCertified { chunks }),
+        ] if witness.witness.chunk_id() == &delivered && chunks.contains(&certified)
+    );
 }

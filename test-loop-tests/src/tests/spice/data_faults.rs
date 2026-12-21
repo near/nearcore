@@ -2,10 +2,14 @@
 //! a chunk on their own, so certification advances only while witnesses reach the validators that
 //! produce nothing. Each test arms a fault against a producer, then asserts the fault fired and
 //! that every recipient endorsed and certification kept advancing;
-//! `test_spice_partial_data_faults_starve_the_recipients` is the control in which it stops.
+//! `test_spice_partial_data_faults_starve_the_recipients` is the control in which it stops. A
+//! recipient whose code is still on its way when its chunk is certified need not endorse it, but
+//! must release it.
 //!
 //! Faults are keyed by the sending account, so every recipient sees the same treatment and all of
 //! them are asserted on: a fault reaching only some recipients is a harness bug.
+//! `test_spice_a_recipient_whose_code_never_arrives_releases_the_chunk_once_it_is_certified`
+//! starves one recipient through the network rules instead, not through the fault harness.
 // TODO(spice-data-distribution): assert how many chunks the recipient endorsed rather than that it
 // endorsed at all. Under dropped or delayed pushes the slower recipient recovers a fraction of what
 // the faster one does, which having endorsed cannot tell apart from recovering every chunk.
@@ -13,16 +17,21 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::drop_condition::DropCondition;
 use crate::setup::env::TestLoopEnv;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::setup::spice_partial_data_faults::{
     SpiceDataKind, SpicePartialDataFaults, SpicePartialDataObserved,
 };
 use crate::setup::state::NodeExecutionData;
 use crate::utils::account::create_account_id;
+use crate::utils::node::TestLoopNode;
 use near_async::time::Duration;
+use near_chain_configs::TrackedShardsConfig;
 use near_client::spice::data_manager::DATA_PARTS_RATIO;
+use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::gas::Gas;
 use near_primitives::reed_solomon::reed_solomon_num_data_parts;
+use near_primitives::spice::partial_data::SpiceDataIdentifier;
 use near_primitives::types::{AccountId, Balance, BlockHeight, ShardId, SpiceChunkId};
 use parking_lot::Mutex;
 use std::collections::HashSet;
@@ -352,6 +361,79 @@ fn test_spice_partial_data_faults_none_armed() {
     assert_endorsed(&observed, &recipients);
 }
 
+/// Producers are designated validators of their own chunks, and so is a validator applying every
+/// shard itself: none of them is sent a witness, so none may hold a pending chunk, while the
+/// recipients that do validate still endorse. A recipient holds no chunk that a block below its
+/// head certifies: the report of the head block's trigger may still be on its way.
+#[spice_only_test]
+fn test_spice_no_node_holds_pending_chunks_for_a_shard_it_applies_itself() {
+    /// Blocks to run, checking after every event.
+    const BLOCKS: BlockHeight = 8;
+    init_test_logger();
+    let mut env = TestLoopBuilder::new()
+        .validators(NUM_PRODUCERS, NUM_VALIDATORS)
+        .config_modifier(|config, index| {
+            if index == NUM_PRODUCERS {
+                config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            }
+        })
+        .build();
+    let (_, observed) = env.install_spice_partial_data_faults();
+    let applying: Vec<AccountId> =
+        env.node_datas[..=NUM_PRODUCERS].iter().map(|n| n.account_id.clone()).collect();
+    let validating: Vec<AccountId> =
+        env.node_datas[NUM_PRODUCERS + 1..].iter().map(|n| n.account_id.clone()).collect();
+    let head = env.node_for_account(&validating[0]).head();
+    let assignments = env
+        .node_for_account(&validating[0])
+        .client()
+        .epoch_manager
+        .get_chunk_validator_assignments(&head.epoch_id, ShardId::new(0), head.height + 1)
+        .unwrap();
+    assert!(
+        applying.iter().any(|account| assignments.contains(account)),
+        "no node applying the shard is designated, so the check would pass vacuously"
+    );
+
+    let applying_nodes: Vec<NodeExecutionData> = env.node_datas[..=NUM_PRODUCERS].to_vec();
+    let validating_nodes: Vec<NodeExecutionData> = env.node_datas[NUM_PRODUCERS + 1..].to_vec();
+    let target = env.node_for_account(&validating[0]).head().height + BLOCKS;
+    let mut held_by_recipients = 0;
+    env.runner_for_account(&validating[0]).run_until(
+        |node| {
+            for node_data in &applying_nodes {
+                let validator =
+                    node.data.get(&node_data.spice_chunk_validator_sender.actor_handle());
+                let account = &node_data.account_id;
+                assert!(validator.pending_chunks().is_empty(), "{account} holds a pending chunk");
+            }
+            for node_data in &validating_nodes {
+                let validator =
+                    node.data.get(&node_data.spice_chunk_validator_sender.actor_handle());
+                let recipient = TestLoopNode { data: node.data, node_data };
+                let head_height = recipient.head().height;
+                let account = &node_data.account_id;
+                for chunk in validator.pending_chunks() {
+                    held_by_recipients += 1;
+                    if let Some((certified_at, _)) =
+                        recipient.certifying_height_and_endorsers(&chunk)
+                    {
+                        assert!(
+                            certified_at >= head_height,
+                            "{account} holds {chunk:?}, certified at {certified_at} below its head {head_height}"
+                        );
+                    }
+                }
+            }
+            node.head().height >= target
+        },
+        Duration::seconds(BLOCKS as i64 * 2),
+    );
+
+    assert!(held_by_recipients > 0, "no recipient held a chunk, so the check passed vacuously");
+    assert_endorsed(&observed.lock(), &validating);
+}
+
 /// The control for the fault tests: with every producer silent the recipients have nothing to
 /// validate and never endorse, and without their stake certification stops while blocks keep being
 /// produced. If this ever keeps certifying, the others are passing without the data path.
@@ -578,8 +660,23 @@ fn assert_endorsed_chunks(
     }
 }
 
+/// Each of `chunks` endorsed by some recipient. A recipient whose code is still on its way when the
+/// chunk is certified drops the chunk and never endorses it, so not every recipient need endorse.
+fn assert_endorsed_by_a_recipient(
+    observed: &SpicePartialDataObserved,
+    recipients: &[AccountId],
+    chunks: &[SpiceChunkId],
+) {
+    for chunk in chunks {
+        let endorsed = recipients.iter().any(|recipient| {
+            observed.endorsements.get(recipient).is_some_and(|endorsed| endorsed.contains(chunk))
+        });
+        assert!(endorsed, "no recipient endorsed {chunk:?}");
+    }
+}
+
 #[spice_only_test]
-fn test_spice_contract_code_arrives_when_all_but_one_holder_drop_it() {
+fn test_spice_contract_code_reaches_a_recipient_when_all_but_one_holder_drop_it() {
     let Setup { mut env, producers, recipients, faults, observed } = setup_with_cold_code_cache();
     let chunks = call_contract_under(&mut env, &producers, || {
         let mut faults = faults.lock();
@@ -594,7 +691,70 @@ fn test_spice_contract_code_arrives_when_all_but_one_holder_drop_it() {
 
     let observed = observed.lock();
     assert!(observed.dropped > 0, "no code response was dropped");
-    assert_endorsed_chunks(&observed, &recipients, &chunks);
+    assert_endorsed_by_a_recipient(&observed, &recipients, &chunks);
+    for recipient in &recipients {
+        let node_data = env.get_node_data_by_account_id(recipient);
+        let pending = env
+            .test_loop
+            .data
+            .get(&node_data.spice_chunk_validator_sender.actor_handle())
+            .pending_chunks();
+        let endorsed = observed.endorsements.get(recipient).cloned().unwrap_or_default();
+        for chunk in &chunks {
+            assert!(
+                endorsed.contains(chunk) || !pending.contains(chunk),
+                "{recipient} neither endorsed {chunk:?} nor released it"
+            );
+        }
+    }
+}
+
+/// A recipient whose code never arrives cannot endorse the chunk that calls the contract, and the
+/// others certify it without that recipient. The chunk leaves the recipient once it is reported
+/// certified, which is the only way out: it is canonical, unendorsed, and far from LRU eviction.
+#[spice_only_test]
+fn test_spice_a_recipient_whose_code_never_arrives_releases_the_chunk_once_it_is_certified() {
+    let Setup { mut env, producers, recipients, faults: _, observed } =
+        setup_with_cold_code_cache();
+    let starved = recipients[0].clone();
+    let rule = env.node_network_for_account(&starved).drop_incoming(NetworkRequestsMatcher::new(
+        |request| {
+            matches!(
+                request,
+                NetworkRequests::SpicePartialData { partial_data, .. }
+                    if matches!(partial_data.id(), SpiceDataIdentifier::ContractCode(_))
+            )
+        },
+    ));
+    let chunks = call_contract_under(&mut env, &producers, || {});
+
+    run_past_certified_frontier(&mut env, &starved, PULL_HEIGHTS);
+
+    assert!(rule.matched() > 0, "no code response to {starved} was dropped");
+    let observed = observed.lock();
+    assert!(observed.data_requests.contains_key(&starved), "{starved} never asked for code");
+    let endorsed_by_starved = observed.endorsements.get(&starved).cloned().unwrap_or_default();
+    assert!(
+        chunks.iter().any(|chunk| !endorsed_by_starved.contains(chunk)),
+        "{starved} endorsed every call chunk, so the dropped code was not needed"
+    );
+    assert_endorsed_chunks(&observed, &recipients[1..], &chunks);
+    let node = env.node_for_account(&starved);
+    for chunk in &chunks {
+        assert!(node.certifying_height_and_endorsers(chunk).is_some(), "{chunk:?} not certified");
+    }
+    let node_data = env.get_node_data_by_account_id(&starved);
+    let pending = env
+        .test_loop
+        .data
+        .get(&node_data.spice_chunk_validator_sender.actor_handle())
+        .pending_chunks();
+    for chunk in &chunks {
+        assert!(
+            !pending.contains(chunk),
+            "{starved} still holds {chunk:?} after its certification"
+        );
+    }
 }
 
 #[spice_only_test]

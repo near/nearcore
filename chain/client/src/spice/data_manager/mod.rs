@@ -18,7 +18,7 @@ mod serve_budget;
 mod serve_cap;
 
 use crate::spice::data_distributor_wire::Authenticated;
-use crate::spice::produces_shard_in;
+use crate::spice::{canonical_block_hash, produces_shard_in};
 pub(crate) use data_id::{AtHeight, ContractCodeId, Decoded};
 pub use data_id::{CodedId, ReceiptProofId};
 pub(crate) use encode::{EncodedData, EncodedLengthTooLarge, encode};
@@ -139,10 +139,11 @@ pub(crate) enum ContractAccessesOutcome {
     FromProducer(Authenticated<ContractAccesses>),
     /// The block is not known yet; the accesses are kept until it is processed.
     Parked,
-    /// Accesses this node does not keep: a repeat from a sender already recorded or parked for
-    /// the chunk; for a chunk below the witness kind's lowest needed height; for a block not known
-    /// yet, from a sender producing the chunk's shard in neither epoch of the header head or over
-    /// its parking budget; or the chain could not be read.
+    /// Accesses this node does not keep: for a chunk whose witness is done, certified or endorsed
+    /// by us; a repeat from a sender already recorded or parked for the chunk; for a chunk below
+    /// the witness kind's lowest needed height; for a block not known yet, from a sender producing
+    /// the chunk's shard in neither epoch of the header head or over its parking budget; or the
+    /// chain could not be read.
     NotWanted,
 }
 
@@ -172,6 +173,8 @@ pub(crate) struct ProcessedBlockOutput {
     pub(crate) pull_requests: Vec<PullRequest>,
     /// The block's parked messages handed over.
     pub(crate) handed_over: ParkedOutput,
+    /// The chunks the processed block certifies.
+    pub(crate) certified_chunks: Vec<SpiceChunkId>,
 }
 
 /// A message parked while its block was unknown: its kind and what it was for.
@@ -409,7 +412,7 @@ impl SpiceDataManager {
     /// applied.
     fn is_fork_at_or_below_final_head(&self, block: &BlockHeader) -> Result<bool, Error> {
         Ok(self.heights.at_or_below_final_head(block.height())
-            && self.canonical_block_hash(block.height())? != Some(*block.hash()))
+            && canonical_block_hash(&self.chain_store, block.height())? != Some(*block.hash()))
     }
 
     /// The producers of the coded `id` from `block`.
@@ -507,6 +510,9 @@ impl SpiceDataManager {
             sender,
         ) {
             Ok(true) => {
+                if self.items.is_marked_done(&CodedId::Witness(chunk.id().clone())) {
+                    return Ok(ContractAccessesOutcome::NotWanted);
+                }
                 let hashes = &accesses.payload().hashes;
                 if self.items.add_code_holder(&self.heights, &chunk, sender.clone(), hashes) {
                     Ok(ContractAccessesOutcome::FromProducer(accesses))
@@ -643,13 +649,17 @@ impl SpiceDataManager {
                 None
             }
         };
-        let handed_over = match self.chain_store.get_block(block_hash) {
-            Ok(block) => self
-                .track_block(&block)
-                .expect("chain and epoch data of a processed block should be readable"),
+        let (handed_over, certified_chunks) = match self.chain_store.get_block(block_hash) {
+            Ok(block) => {
+                let handed_over = self
+                    .track_block(&block)
+                    .expect("chain and epoch data of a processed block should be readable");
+                // TODO(spice-data-distribution): remove once the validator declares its own needs.
+                (handed_over, witness::certified_chunks(&block))
+            }
             Err(err) => {
                 tracing::error!(target: "spice_data_distribution", ?err, ?block_hash, "failed to read the block");
-                ParkedOutput::default()
+                (ParkedOutput::default(), Vec::new())
             }
         };
         // After the hand-over, so parked parts never age out on the trigger that takes them.
@@ -660,6 +670,7 @@ impl SpiceDataManager {
         ProcessedBlockOutput {
             pull_requests: self.pulls.to_issue(now, &self.items, &mut self.delivered_items),
             handed_over,
+            certified_chunks,
         }
     }
 
@@ -852,7 +863,7 @@ impl SpiceDataManager {
             .inspect(|id| debug_assert!(self.items.is_marked_done(id), "a scheduled proof is done"))
             .collect();
         for height in self.items.heights_in((from, Bound::Included(final_height))) {
-            let canonical = match self.canonical_block_hash(height) {
+            let canonical = match canonical_block_hash(&self.chain_store, height) {
                 Ok(canonical) => canonical,
                 Err(err) => {
                     tracing::error!(target: "spice_data_distribution", ?err, height, "failed to read the canonical block");
@@ -864,15 +875,6 @@ impl SpiceDataManager {
         }
         for id in removed {
             self.remove_item(&id);
-        }
-    }
-
-    /// Hash of the canonical block at `height`; `None` if the canonical chain has none there.
-    fn canonical_block_hash(&self, height: BlockHeight) -> Result<Option<CryptoHash>, Error> {
-        match self.chain_store.get_block_hash_by_height(height) {
-            Ok(hash) => Ok(Some(hash)),
-            Err(Error::DBNotFoundErr(_)) => Ok(None),
-            Err(err) => Err(err),
         }
     }
 
