@@ -1456,7 +1456,9 @@ fn test_cloud_archival_fully_skipped_batch() {
 /// skipped slots, with one shard's chunks also dropped mid-range. Exercises
 /// the missing-block handling in `bootstrap_range` and the carried-over-chunk
 /// path during state apply.
-#[ignore_spice("TODO(spice-test, cloud_archival): cloud archival does not support spice yet.")]
+#[ignore_spice(
+    "TODO(spice-test, cloud_archival): the test drops chunks by withholding pre-spice endorsements, which spice does not need to include a chunk."
+)]
 #[test]
 // TODO(cloud_archival): assert the balance against a bootstrapped block once the
 // reader carries a chain head above genesis. The query resolves against that head,

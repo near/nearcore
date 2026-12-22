@@ -475,8 +475,8 @@ pub async fn find_present_block_below(
 pub struct SnapshotInfo {
     pub epoch_height: EpochHeight,
     pub epoch_id: EpochId,
-    /// The header chunk's `height_included` without spice. Under spice, the height after the
-    /// epoch's first block, which is its sync block.
+    /// The header chunk's `height_included` without spice. Under spice, `epoch_start_height + 1`:
+    /// the snapshot holds the state after the epoch's first block.
     pub first_height: BlockHeight,
 }
 
