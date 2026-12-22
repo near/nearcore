@@ -949,8 +949,9 @@ def register_subcommands(subparsers):
         help=
         '''Stream the source chain out of a cloud archive bucket (neard mirror run --source-cloud-archive).
         No state is copied, so a bucket without state snapshots works. Without --source-home, the
-        traffic generator reads through the reader home that make-reader-home.sh makes in its
-        neard home (see docs/mirror.md). The traffic generator keeps the
+        traffic generator reads through the reader home in its neard home, which it makes on the
+        first such start with the bucket from its instance metadata (see docs/mirror.md). The
+        traffic generator keeps the
         source settings, so a later start-traffic without --source-* flags reuses them; one with any
         --source-* flag replaces them all.
         ''')
@@ -958,7 +959,7 @@ def register_subcommands(subparsers):
         '--source-home',
         type=str,
         help=
-        'Source near home on the traffic generator to read the source chain from. Defaults to the RPC backup home, or with --source-cloud-archive to the reader home that make-reader-home.sh makes.'
+        'Source near home on the traffic generator to read the source chain from. Defaults to the RPC backup home, or with --source-cloud-archive to the reader home in its neard home.'
     )
     start_traffic_parser.add_argument(
         '--source-rpc-backup',

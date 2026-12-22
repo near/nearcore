@@ -12,16 +12,16 @@ class TestCloudArchiveStream(TestSetup):
       mainnet cloud archive bucket.
     - No shard shuffling, no archival nodes, no state dumper.
     - Epoch length 14500 (about 2h at forknet block speed).
-    - No upgrade step. The neard binary comes from --neard-binary-url and must
-      have `neard mirror run --source-cloud-archive`; a binary without it
-      leaves the forknet with no traffic.
+    - Start height from --start-height: the height of a forknet image whose
+      blocks the cloud archive bucket holds.
+    - No upgrade step. The traffic host runs the upgrade binary when one is
+      given, else the start binary. That binary must have
+      `neard mirror run --source-cloud-archive`; without it the forknet gets
+      no traffic.
     """
 
     def __init__(self, args):
         super().__init__(args)
-        # The mainnet bucket holds every block from 220204320 up.
-        self.start_height = 220587532
-        self.args.start_height = self.start_height
         self.node_hardware_config = NodeHardware.SameConfig(
             num_chunk_producer_seats=10, num_chunk_validator_seats=10)
         self.epoch_len = 14500
@@ -30,6 +30,4 @@ class TestCloudArchiveStream(TestSetup):
         self.tracing_server = False
         self.regions = "europe-west4"
         self.genesis_protocol_version = 88
-        # The reader home must exist on the traffic host before start:
-        # make-reader-home.sh, see docs/mirror.md.
-        self.source_cloud_archive = True
+        self.traffic_source = 'cloud'

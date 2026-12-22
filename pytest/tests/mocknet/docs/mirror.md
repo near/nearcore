@@ -14,7 +14,7 @@ To setup the GCP hosts that you want to use in your mocknet, you need to create 
 
 Start in Infra-ops repo, in `infra-ops/provisioning/terraform/infra/network/mocknet` [folder (link)](https://github.com/Near-One/infra-ops/tree/main/provisioning/terraform/infra/network/mocknet/). Make a copy of `example-forknet` folder. 
 
-Find the forknet image that you are going to use in your test by running `sh mirror-base/util.sh ls-test-cases`. If you are not sure, use the latest `START_HEIGHT`.
+Find the forknet image that you are going to use in your test by running `sh mirror-base/util.sh ls-test-cases`. The height at the end of the image name is the `START_HEIGHT`. If you are not sure, use the latest one.
 
 In your newly created folder, edit the `main.tf` file:
 
@@ -23,6 +23,7 @@ In your newly created folder, edit the `main.tf` file:
 * state_dumper : true/false #  When set to `true`, it creates the infrastructure needed for state sync, including a state part dumper and state parts bucket. If you don't plan to have your nodes change tracked shards, keep it `false`.
 * **nodes_location** : here you add your nodes in different locations. Only use [these locations](https://github.com/Near-One/infra-ops/blob/main/ansible/prometheus-scrapper/update-config-prometheus.yml) .
 * **tracing_server**: If you want to gather traces on a dedicated server.
+* **traffic_source**: `"disk"` (default) gives the traffic host the RPC backup disk. `"cloud"` gives it none; the traffic then comes from a cloud archive bucket. See [Traffic source](#traffic-source).
 * **machine_type** : Depending on your need "n2d-standard-16" has 64GB RAM while"n2d-standard-8" has 32GB.
 
 Edit `resources.tf`:
@@ -158,18 +159,29 @@ reads the mainnet blocks from one of two sources:
   `neard mirror run --source-cloud-archive`, and the start height must be a
   block the bucket holds.
 
-For the cloud archive, make the reader home on the traffic host first. It is
-`~/.near/target/cloud-archive-reader`, made from `neard init --chain-id mainnet`
-with the bucket in its config. Stop the traffic before you make it again:
-
 ```none
-mirror --host-type traffic run-cmd --cmd "bash ~/.near/target/forknet/make-reader-home.sh BUCKET"
 mirror start-traffic --source-cloud-archive
 ```
 
-The mirror fills the reader store from the bucket when it starts, from the
-fork height on, and extends it while it runs. A later `start-traffic` keeps the
-source. `start-traffic --source-rpc-backup` goes back to the RPC backup.
+The mirror reads the bucket through the reader home
+`~/.near/target/cloud-archive-reader`. The first such start makes it with
+`make-reader-home.sh`: `neard init --chain-id mainnet`, and a config that names
+the bucket from the traffic VM's instance metadata attribute
+`cloud-archive-bucket`, which the forknet Terraform sets. The mirror fills the
+reader store from the bucket when it starts, from the fork height on, and
+extends it while it runs. `new-test` and `reset` keep the reader home. To make
+it again, for example with another bucket, stop the traffic and run
+`make-reader-home.sh [BUCKET]` on the traffic host. A traffic VM made before
+the forknet Terraform set the attribute needs the bucket argument:
+
+```none
+mirror stop-traffic
+mirror --host-type traffic run-cmd --cmd "bash ~/.near/target/forknet/make-reader-home.sh BUCKET"
+```
+
+A later `start-traffic` keeps the source. `start-traffic --source-rpc-backup`
+goes back to the RPC backup. On a traffic host made without the source disk,
+the RPC backup start fails with "no RPC backup".
 
 ### Stop the network
 

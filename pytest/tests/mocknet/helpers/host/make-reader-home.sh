@@ -5,14 +5,20 @@
 # backup is not needed. The config tracks all shards, as the mirror needs every
 # chunk, and names the bucket. The mirror fills the store from the bucket when
 # it starts. An existing reader home is replaced, but not while neard runs.
-# Usage: make-reader-home.sh BUCKET
+# Usage: make-reader-home.sh [BUCKET]
+# Without BUCKET, the bucket is the instance metadata attribute
+# cloud-archive-bucket, which the forknet Terraform sets on the traffic VM.
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/common.sh"
 lock_host
 
 bucket=${1:-}
 if [ -z "$bucket" ]; then
-    echo "no cloud archive bucket" >&2
+    bucket=$(curl -fsS --retry 3 -H "Metadata-Flavor: Google" \
+        http://metadata.google.internal/computeMetadata/v1/instance/attributes/cloud-archive-bucket) || true
+fi
+if [ -z "$bucket" ]; then
+    echo "no cloud archive bucket: pass one, or set the instance metadata attribute cloud-archive-bucket" >&2
     exit 1
 fi
 
