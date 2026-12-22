@@ -2385,6 +2385,7 @@ fn test_cloud_archival_writer_resharding_known_shard_layout_versions() {
 /// of the pre-split epoch; the capture is a block-hash prefix scan, so it is
 /// layout-agnostic and round-trips the rows the row writer wrote (the anchor's own
 /// pre-split layout) without consulting any layout.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn test_cloud_archival_reader_reconstructs_chunk_producers() {
     let mut h = CloudArchiveHarness::builder().enable_resharding().disable_gc().build();
