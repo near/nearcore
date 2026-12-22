@@ -486,10 +486,6 @@ def start_traffic_cmd(ctx: CommandContext):
     source_cloud_archive = getattr(ctx.args, 'source_cloud_archive', False)
     source_home = getattr(ctx.args, 'source_home', None)
     source_rpc_backup = getattr(ctx.args, 'source_rpc_backup', False)
-    if source_cloud_archive and source_home is None:
-        sys.exit(
-            '--source-cloud-archive needs --source-home, a cloud archive reader home'
-        )
     if source_rpc_backup and (source_cloud_archive or source_home is not None):
         sys.exit(
             '--source-rpc-backup cannot be combined with other --source-* flags'
@@ -952,8 +948,9 @@ def register_subcommands(subparsers):
         action='store_true',
         help=
         '''Stream the source chain out of a cloud archive bucket (neard mirror run --source-cloud-archive).
-        No state is copied, so a bucket without state snapshots works. Needs --source-home, a
-        cloud archive reader home on the traffic generator. The traffic generator keeps the
+        No state is copied, so a bucket without state snapshots works. Without --source-home, the
+        traffic generator reads through the reader home that make-reader-home.sh makes in its
+        neard home (see docs/mirror.md). The traffic generator keeps the
         source settings, so a later start-traffic without --source-* flags reuses them; one with any
         --source-* flag replaces them all.
         ''')
@@ -961,7 +958,7 @@ def register_subcommands(subparsers):
         '--source-home',
         type=str,
         help=
-        'Source near home on the traffic generator to read the source chain from. Defaults to the RPC backup home.'
+        'Source near home on the traffic generator to read the source chain from. Defaults to the RPC backup home, or with --source-cloud-archive to the reader home that make-reader-home.sh makes.'
     )
     start_traffic_parser.add_argument(
         '--source-rpc-backup',

@@ -144,6 +144,33 @@ mirror start-traffic
 mirror start-nodes
 ```
 
+### Traffic source
+
+The traffic generator replays mainnet transactions with `neard mirror run`. It
+reads the mainnet blocks from one of two sources:
+
+- The RPC backup on the traffic source disk, `~/.near/source`. This is the
+  default. The backup holds a few epochs of blocks, so the traffic stops after
+  that.
+- A cloud archive bucket (`start-traffic --source-cloud-archive`). The traffic
+  starts at the fork height and does not run out. The traffic host does not
+  need the source disk. It needs read access to the bucket, the binary needs
+  `neard mirror run --source-cloud-archive`, and the start height must be a
+  block the bucket holds.
+
+For the cloud archive, make the reader home on the traffic host first. It is
+`~/.near/target/cloud-archive-reader`, made from `neard init --chain-id mainnet`
+with the bucket in its config. Stop the traffic before you make it again:
+
+```none
+mirror --host-type traffic run-cmd --cmd "bash ~/.near/target/forknet/make-reader-home.sh BUCKET"
+mirror start-traffic --source-cloud-archive
+```
+
+The mirror fills the reader store from the bucket when it starts, from the
+fork height on, and extends it while it runs. A later `start-traffic` keeps the
+source. `start-traffic --source-rpc-backup` goes back to the RPC backup.
+
 ### Stop the network
 
 ```none
