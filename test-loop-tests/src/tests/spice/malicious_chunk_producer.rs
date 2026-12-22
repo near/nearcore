@@ -18,7 +18,7 @@ use near_primitives::shard_layout::ShardUId;
 use near_primitives::sharding::EncodedShardChunk;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
-use near_primitives::types::{Balance, BlockHeight, Gas};
+use near_primitives::types::{Balance, BlockHeight, Gas, ShardId};
 use near_primitives::utils::{get_endorsements_key_prefix, get_spice_invalid_chunk_key_rev};
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
@@ -380,4 +380,116 @@ fn stored_invalid_chunk_keys(node: &TestLoopNode) -> Vec<Box<[u8]>> {
 
 fn cold_head_height(node: &TestLoopNode) -> BlockHeight {
     node.store().get_ser::<Tip>(DBCol::BlockMisc, COLD_HEAD_KEY).map_or(0, |tip| tip.height)
+}
+
+/// Under SPICE an invalid chunk has no `ShardChunk` in `DBCol::Chunks`. Block processing must still
+/// update the pool and the pending transaction queue for a transaction included next to an invalid
+/// chunk, and a restart must rebuild the queue from the uncertified blocks.
+#[spice_only_test]
+fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queue() {
+    init_test_logger();
+
+    // A non-validator tracks all shards and never produces chunks, so only block processing can
+    // update its pool and pending transaction queue.
+    let sender = create_account_id("user0");
+    let receiver = create_account_id("user1");
+    let observer = create_account_id("observer");
+    let mut env = TestLoopBuilder::new()
+        .validators(2, 0)
+        .num_shards(2)
+        .add_user_accounts([&sender, &receiver], Balance::from_near(1_000))
+        .add_non_validator_client(&observer)
+        .config_modifier(|config, _| config.set_spice_pending_transaction_queue_enabled(true))
+        .build();
+
+    let observer_node = env.node_for_account(&observer);
+    let epoch_id = observer_node.head().epoch_id;
+    let epoch_manager = observer_node.client().epoch_manager.clone();
+    let shard_layout = epoch_manager.get_shard_layout(&epoch_id).unwrap();
+    let invalid_shard_id = shard_layout.shard_ids().next().unwrap();
+    let tx_shard_uid = shard_layout.account_id_to_shard_uid(&sender);
+    assert_ne!(
+        tx_shard_uid.shard_id(),
+        invalid_shard_id,
+        "the transaction must be in a valid chunk after the invalid chunk",
+    );
+    let only_producer = |shard_id| {
+        let producers =
+            epoch_manager.get_epoch_chunk_producers_for_shard(&epoch_id, shard_id).unwrap();
+        assert_eq!(producers.len(), 1, "shard {shard_id} needs a single chunk producer");
+        producers[0].clone()
+    };
+    let malicious = only_producer(invalid_shard_id);
+    let tx_producer = only_producer(tx_shard_uid.shard_id());
+
+    // Every block now has an invalid chunk before the transaction's chunk.
+    env.runner_for_account(&malicious).send_adversarial_message(
+        NetworkAdversarialMessage::AdvProduceChunks(
+            AdvProduceChunksMode::ProduceWithCorruptedTxRoot,
+        ),
+    );
+    // Chunks already in flight are still valid.
+    env.runner_for_account(&observer)
+        .run_until(|node| !stored_invalid_chunk_keys(node).is_empty(), Duration::seconds(30));
+
+    let tx = env.node_for_account(&observer).tx_send_money(
+        &sender,
+        &receiver,
+        Balance::from_millinear(1),
+    );
+    let nonce = tx.transaction.nonce().nonce();
+    env.node_for_account(&tx_producer).submit_tx_pool(tx.clone());
+    let tx_hash = env.node_for_account(&observer).submit_tx_pool(tx.clone());
+    env.runner_for_account(&observer).run_until(
+        |node| tx_in_shard_chunk(node, tx_shard_uid.shard_id(), tx_hash),
+        Duration::seconds(30),
+    );
+
+    let pending_nonce = |node: &TestLoopNode| {
+        node.client()
+            .chunk_producer
+            .pending_transaction_queue
+            .lock()
+            .get(&tx_shard_uid)
+            .map(|queue| queue.get_pending_constraints(&tx).max_nonce)
+    };
+    let node = env.node_for_account(&observer);
+    let block = node.head_block();
+    let chunks = block.chunks();
+    let first_new_chunk = chunks.iter_new().next().unwrap();
+    assert_eq!(first_new_chunk.shard_id(), invalid_shard_id);
+    assert!(
+        node.store()
+            .chunk_store()
+            .is_invalid_chunk(first_new_chunk.height_created(), first_new_chunk.chunk_hash())
+            .is_some(),
+        "the block with tx {tx_hash} has no invalid chunk before the tx chunk",
+    );
+    let pooled = node
+        .client()
+        .chunk_producer
+        .sharded_tx_pool
+        .lock()
+        .get_pool_iterator(tx_shard_uid)
+        .map_or(0, |pool| pool.drain().len());
+    assert_eq!(pooled, 0, "tx {tx_hash} is still in the pool of {observer}");
+    assert_eq!(pending_nonce(&node), Some(nonce), "block processing dropped the pending nonce");
+
+    let identifier = env.get_node_data_by_account_id(&observer).identifier.clone();
+    let node_state = env.kill_node(&identifier);
+    env.restart_node(&format!("{identifier}-restart"), node_state);
+    assert_eq!(
+        pending_nonce(&env.node_for_account(&observer)),
+        Some(nonce),
+        "restart dropped the pending nonce",
+    );
+}
+
+/// Whether the chunk of `shard_id` in the head block of `node` carries `tx_hash`.
+fn tx_in_shard_chunk(node: &TestLoopNode, shard_id: ShardId, tx_hash: CryptoHash) -> bool {
+    let block = node.head_block();
+    block.chunks().iter_new().filter(|header| header.shard_id() == shard_id).any(|header| {
+        let chunk = node.client().chain.get_chunk(header.chunk_hash()).unwrap();
+        chunk.to_transactions().iter().any(|tx| tx.get_hash() == tx_hash)
+    })
 }
