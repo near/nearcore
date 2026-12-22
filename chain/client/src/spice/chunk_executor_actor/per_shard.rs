@@ -3,7 +3,6 @@
 
 use super::coordinator::{ExecutorApplyChunksDone, FailedToApplyChunkError};
 use super::receipt_tracker::UnverifiedReceiptTracker;
-use super::storage::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::chunk_validator_actor::send_spice_chunk_endorsement;
 use crate::spice::data_distributor_actor::{
     SpiceDataDistributorAdapter, SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness,
@@ -461,7 +460,8 @@ impl PerShardChunkExecutor {
         source_shard_layout
             .shard_ids()
             .filter_map(|from_shard_id| {
-                self.chain_store.get_receipt_proof(block_hash, to_shard_id, from_shard_id)
+                let source = SpiceChunkId { block_hash: *block_hash, shard_id: from_shard_id };
+                self.chain_store.get_receipt_proof(&source, to_shard_id)
             })
             .collect()
     }
@@ -759,13 +759,9 @@ impl PerShardChunkExecutor {
         let ChunkExecutionData { witness: state_witness, code_accesses: contract_accesses } =
             self.create_chunk_execution_data(block, apply_result, shard_id)?;
 
-        save_witness_and_contract_accesses(
-            &self.chain_store,
-            block.hash(),
-            shard_id,
-            &state_witness,
-            &contract_accesses,
-        );
+        let mut store_update = self.chain_store.chunk_store().store_update();
+        store_update.set_witness(&state_witness);
+        store_update.commit();
         self.data_distributor_adapter
             .send(SpiceDistributorStateWitness { state_witness, contract_accesses });
 
@@ -960,10 +956,9 @@ impl PerShardChunkExecutor {
     }
 
     fn save_produced_receipts(&self, block_hash: &CryptoHash, receipt_proofs: &[ReceiptProof]) {
-        let store = self.chain_store.store();
-        let mut store_update = store.store_update();
+        let mut store_update = self.chain_store.store_update();
         for proof in receipt_proofs {
-            save_receipt_proof(&mut store_update, &block_hash, &proof)
+            store_update.set_receipt_proof(block_hash, proof);
         }
         store_update.commit();
     }

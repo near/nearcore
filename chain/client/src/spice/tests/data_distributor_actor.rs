@@ -1,6 +1,4 @@
-use crate::spice::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, save_receipt_proof, save_witness_and_contract_accesses,
-};
+use crate::spice::chunk_executor_actor::ExecutorIncomingUnverifiedReceipts;
 use crate::spice::chunk_validator_actor::{
     SpiceChunkStateWitnessMessage, SpiceContractAccessesReceived,
 };
@@ -10,11 +8,11 @@ use crate::spice::data_distributor_actor::{
 };
 use crate::spice::data_distributor_wire::Rejected;
 use crate::spice::data_manager::{
-    AssembledDataError, CodedId, ContractCodeId, DATA_PARTS_RATIO, SenderFault,
+    AssembledDataError, CodedId, ContractCodeId, DATA_PARTS_RATIO, ReceiptProofId, SenderFault,
 };
 use crate::spice::tests::{
     build_pre_spice_block, build_to_last_pre_spice_block, coded_wire_id,
-    pre_spice_boundary_genesis, save_and_record_block, store_code,
+    pre_spice_boundary_genesis, save_and_record_block, save_witness, store_code,
 };
 use assert_matches::assert_matches;
 use itertools::Itertools as _;
@@ -88,7 +86,6 @@ use near_primitives::types::Balance;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{BlockHeight, ChunkExecutionResult};
 use near_primitives::types::{ShardId, SpiceChunkId, SpiceUncertifiedChunkInfo};
-use near_primitives::utils::get_contract_accesses_key;
 use near_primitives::utils::get_execution_results_key;
 use near_primitives::validator_signer::InMemoryValidatorSigner;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
@@ -421,7 +418,7 @@ fn non_producer_witness_validator_account(chain: &Chain) -> AccountId {
 
 fn test_receipt_proof_data_id(block: &Block) -> CodedId {
     let proof = new_test_receipt_proof(block);
-    CodedId::receipt_proof(*block.hash(), proof.1.from_shard_id, proof.1.to_shard_id)
+    CodedId::ReceiptProof(ReceiptProofId::from_shard_proof(*block.hash(), &proof.1))
 }
 
 fn producers_of_receipt_proof(
@@ -762,14 +759,7 @@ fn test_receipts_can_be_reconstructed_impl(num_chunk_producers: usize) {
     else {
         panic!();
     };
-    assert_eq!(
-        CodedId::ReceiptProof(delivered_id),
-        CodedId::receipt_proof(
-            *block.hash(),
-            receipt_proof.1.from_shard_id,
-            receipt_proof.1.to_shard_id,
-        )
-    );
+    assert_eq!(delivered_id, ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1));
     assert_eq!(reconstructed_receipt_proof, receipt_proof);
 }
 
@@ -1241,7 +1231,7 @@ fn test_incoming_partial_data_for_already_known_receipts() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
     let (incoming_data, recipient) = receipt_proof_incoming_data(&chain, &block);
 
@@ -1920,8 +1910,7 @@ fn test_waiting_on_receipts_without_final_execution_head_on_start() {
 
     for block_hash in &blocks {
         assert!(actor.is_tracking(&CodedId::receipt_proof(
-            *block_hash,
-            from_shard_id,
+            SpiceChunkId { block_hash: *block_hash, shard_id: from_shard_id },
             to_shard_id
         )));
     }
@@ -1950,8 +1939,9 @@ fn test_waiting_on_receipts_from_forks_on_start() {
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
 
-    let id_at =
-        |block_hash: CryptoHash| CodedId::receipt_proof(block_hash, from_shard_id, to_shard_id);
+    let id_at = |block_hash: CryptoHash| {
+        CodedId::receipt_proof(SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard_id)
+    };
     for block_hash in [*next_block.hash(), *next_next_block.hash(), *fork_block.hash()] {
         assert!(actor.is_tracking(&id_at(block_hash)));
     }
@@ -1980,7 +1970,10 @@ fn test_a_proof_certified_before_a_restart_is_pulled_after_it() {
     fake_runner.run_queued_actions(&mut actor);
     actor.handle(ProcessedBlock { block_hash: *later_block.hash() });
 
-    let data_id = coded_wire_id(&CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id));
+    let data_id = coded_wire_id(&CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+        to_shard_id,
+    ));
     let requested = requested_receipt_proofs(&mut outgoing_rc);
     let producers = chain
         .epoch_manager
@@ -2022,7 +2015,10 @@ fn test_a_receipt_proof_the_chunk_executor_misses_is_tracked_and_pulled_at_once(
     let mut fake_runner = FakeDelayedActionRunner::default();
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
-    let id = CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let id = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+        to_shard_id,
+    );
     assert!(!actor.is_tracking(&id));
 
     let source = SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id };
@@ -2062,12 +2058,10 @@ fn test_not_waiting_on_receipts_we_already_have_on_start() {
     let block = latest_block(&chain);
     let next_block = produce_block(&mut chain, &block);
 
+    let receipt_proof =
+        ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] });
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(
-        &mut store_update,
-        next_block.hash(),
-        &ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] }),
-    );
+    store_update.chain_store_update().set_receipt_proof(next_block.hash(), &receipt_proof);
     store_update.commit();
 
     save_final_execution_head(&chain, &block);
@@ -2078,11 +2072,10 @@ fn test_not_waiting_on_receipts_we_already_have_on_start() {
     actor.start_actor(&mut fake_runner);
     fake_runner.run_queued_actions(&mut actor);
 
-    assert!(!actor.is_tracking(&CodedId::receipt_proof(
+    assert!(!actor.is_tracking(&CodedId::ReceiptProof(ReceiptProofId::from_shard_proof(
         *next_block.hash(),
-        from_shard_id,
-        to_shard_id
-    )));
+        &receipt_proof.1
+    ))));
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
     assert!(
         !requests.iter().any(|(id, _)| matches!(id, SpiceCodedDataIdentifier::ReceiptProof { .. }))
@@ -2108,8 +2101,7 @@ fn test_not_waiting_on_receipts_we_produce_on_start() {
     fake_runner.run_queued_actions(&mut actor);
 
     assert!(!actor.is_tracking(&CodedId::receipt_proof(
-        *next_block.hash(),
-        from_shard_id,
+        SpiceChunkId { block_hash: *next_block.hash(), shard_id: from_shard_id },
         to_shard_id
     )));
     let requests = drain_outgoing_data_requests(&mut outgoing_rc);
@@ -2512,7 +2504,7 @@ fn test_handling_data_request_with_receipts_in_store() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
     let mut producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let total_parts = producers.len();
@@ -2560,13 +2552,7 @@ fn test_handling_data_request_with_witness_in_store() {
     let recipient_chain = new_chain(&chain, &genesis);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
@@ -2668,17 +2654,11 @@ fn test_handling_batched_data_request() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     // The witness shard is the receipt proof's source shard, so one producer holds both.
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
@@ -2731,13 +2711,7 @@ fn test_handling_batched_data_request_serves_available_entries() {
     let receipt_proof = new_test_receipt_proof(&block);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let witness_producers = witness_producer_accounts(&chain, &block, &state_witness);
@@ -2786,17 +2760,11 @@ fn test_handling_batched_data_request_continues_after_failing_entry() {
 
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let receipts_producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
     let witness_producers = witness_producer_accounts(&chain, &block, &state_witness);
@@ -2844,13 +2812,7 @@ fn a_forged_data_request_sends_no_parts_and_counts_as_an_invalid_signature() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
     let producer = producers.swap_remove(0);
@@ -2883,13 +2845,7 @@ fn test_handling_data_request_with_no_entries() {
     let block = latest_block(&chain);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
     let producer = witness_producer_accounts(&chain, &block, &state_witness).swap_remove(0);
     let (_incoming_data, requester) = witness_incoming_data(&chain, &block);
 
@@ -2911,7 +2867,7 @@ fn test_requesting_receipts_when_not_validator() {
     let block = latest_block(&chain);
     let receipt_proof = new_test_receipt_proof(&block);
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), &receipt_proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), &receipt_proof);
     store_update.commit();
 
     let mut producers = producers_of_receipt_proof(&chain, &block, &receipt_proof);
@@ -2968,14 +2924,7 @@ fn test_requesting_receipts_when_not_validator() {
     else {
         panic!();
     };
-    assert_eq!(
-        CodedId::ReceiptProof(delivered_id),
-        CodedId::receipt_proof(
-            *block.hash(),
-            receipt_proof.1.from_shard_id,
-            receipt_proof.1.to_shard_id,
-        )
-    );
+    assert_eq!(delivered_id, ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1));
     assert_eq!(receipt_proof, reconstructed_receipt_proof);
 }
 
@@ -2986,19 +2935,21 @@ fn test_contract_accesses_served_from_store_on_catchup() {
     let (_genesis, chain) = setup(2, 0);
     let block = latest_block(&chain);
 
-    let state_witness = new_test_witness(&block);
+    let contract_accesses: HashSet<CodeHash> =
+        HashSet::from([CodeHash(hash(&[1])), CodeHash(hash(&[2]))]);
+    let state_witness = SpiceChunkStateWitness::new(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: block.chunks()[0].shard_id() },
+        PartialState::TrieValues(vec![]),
+        HashMap::new(),
+        CryptoHash::default(),
+        vec![],
+        contract_accesses.iter().cloned().collect(),
+        None,
+    );
 
     // Persist witness and contract accesses to the store (simulating what the executor does),
     // but do NOT send them through the actor (so the in-memory cache stays empty).
-    let contract_accesses: HashSet<CodeHash> =
-        HashSet::from([CodeHash(hash(&[1])), CodeHash(hash(&[2]))]);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &contract_accesses,
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
     let total_parts = producers.len();
@@ -3032,42 +2983,6 @@ fn test_contract_accesses_served_from_store_on_catchup() {
         }
     }
     assert!(found_accesses, "expected contract accesses message to be sent from store fallback");
-}
-
-/// Witness GC can delete the contract accesses after the witness was read for a request. The
-/// request is then dropped instead of panicking.
-#[spice_only_test]
-fn test_handling_data_request_with_contract_accesses_garbage_collected() {
-    let (_genesis, chain) = setup(2, 0);
-    let block = latest_block(&chain);
-
-    let state_witness = new_test_witness(&block);
-    let shard_id = state_witness.chunk_id().shard_id;
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
-    let mut store_update = chain.chain_store().store().store_update();
-    store_update
-        .delete(DBCol::contract_accesses(), &get_contract_accesses_key(block.hash(), shard_id));
-    store_update.commit();
-
-    let mut producers = witness_producer_accounts(&chain, &block, &state_witness);
-    let total_parts = producers.len();
-    let producer = producers.swap_remove(0);
-    let (_incoming_data, recipient) = witness_incoming_data(&chain, &block);
-    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
-    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
-
-    let data_id = SpiceCodedDataIdentifier::Witness { block_hash: *block.hash(), shard_id };
-    actor.handle(SpiceDataRequestMessage {
-        request: signed_request(want_all_parts(data_id, total_parts), &recipient, &producer),
-        recv_permit: RecvMessagePermit::none(),
-    });
-    assert_matches!(outgoing_rc.try_recv(), Err(TryRecvError::Empty));
 }
 
 fn grow_chain_until_fallback_opens(chain: &mut Chain, shard_id: ShardId) -> SpiceChunkId {
@@ -3223,8 +3138,12 @@ fn test_fork_data_below_the_final_head_is_dropped() {
     produce_block_certifying_uncertified_chunks(&mut chain, &fork_block);
     let uncertified_fork_block = produce_block(&mut chain, &block);
     save_final_execution_head(&chain, &block);
-    let proof_id =
-        |block: &Block| CodedId::receipt_proof(*block.hash(), from_shard_id, to_shard_id);
+    let proof_id = |block: &Block| {
+        CodedId::receipt_proof(
+            SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard_id },
+            to_shard_id,
+        )
+    };
     // The blocks whose witnesses and whose receipt proofs were requested, in that order.
     let requested_blocks = |outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>| {
         let mut witness_blocks = HashSet::new();
@@ -3321,13 +3240,7 @@ fn save_test_witness_for_chunk(chain: &Chain, chunk_id: &SpiceChunkId) -> SpiceC
     let chunk_header =
         chunks.iter_raw().find(|chunk| chunk.shard_id() == chunk_id.shard_id).unwrap();
     let witness = new_test_witness_for_chunk(&block, chunk_header);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        chunk_id.shard_id,
-        &witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &witness);
     witness
 }
 
@@ -3451,13 +3364,7 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
         BTreeSet::new(),
         None,
     );
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        &chunk_id.block_hash,
-        shard_id,
-        &oversized_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &oversized_witness);
 
     let head_block = latest_block(&chain);
     let producer = chain
@@ -3475,35 +3382,6 @@ fn test_a_witness_over_the_cap_is_not_retried_for_the_fallback_on_later_blocks()
     save_test_witness_for_chunk(&chain, &chunk_id);
     let next_block = produce_block(&mut chain, &head_block);
     actor.handle(ProcessedBlock { block_hash: *next_block.hash() });
-    assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
-}
-
-/// Witness GC can delete the contract accesses after the witness was read for the push. The chunk
-/// is then skipped instead of panicking.
-#[spice_only_test]
-fn test_witness_is_not_pushed_with_contract_accesses_garbage_collected() {
-    // More validators than mandates per shard, so some are outside every chunk's designated set.
-    let (_genesis, mut chain) = setup(2, 100);
-    let shard_id = witness_shard_id(&latest_block(&chain));
-    let chunk_id = grow_chain_until_fallback_opens(&mut chain, shard_id);
-    save_test_witness_for_chunk(&chain, &chunk_id);
-    let mut store_update = chain.chain_store().store().store_update();
-    store_update.delete(
-        DBCol::contract_accesses(),
-        &get_contract_accesses_key(&chunk_id.block_hash, shard_id),
-    );
-    store_update.commit();
-
-    let head_block = latest_block(&chain);
-    let producer = chain
-        .epoch_manager
-        .get_epoch_chunk_producers_for_shard(head_block.header().epoch_id(), shard_id)
-        .unwrap()
-        .swap_remove(0);
-
-    let (outgoing_sc, mut outgoing_rc) = unbounded_channel();
-    let mut actor = new_actor_for_account(outgoing_sc, &chain, &producer);
-    actor.handle(ProcessedBlock { block_hash: *head_block.hash() });
     assert!(drain_outgoing_partial_data(&mut outgoing_rc).is_empty());
 }
 
@@ -3699,13 +3577,7 @@ fn test_handling_batched_data_request_gates_entries_separately() {
     let block = latest_block(&chain);
 
     let state_witness = new_test_witness(&block);
-    save_witness_and_contract_accesses(
-        &chain.chain_store,
-        block.hash(),
-        state_witness.chunk_id().shard_id,
-        &state_witness,
-        &HashSet::new(),
-    );
+    save_witness(&chain.chain_store, &state_witness);
 
     // A pre-spice header, taken from a pre-spice genesis, plus an epoch record for its hash
     // as the next block after the head. The gate reads both to rule out the last pre-spice

@@ -852,11 +852,7 @@ impl TestEnv {
                     if id == executor_id {
                         continue;
                     }
-                    let id = ReceiptProofId::new(
-                        block_hash,
-                        receipt_proof.1.from_shard_id,
-                        receipt_proof.1.to_shard_id,
-                    );
+                    let id = ReceiptProofId::from_shard_proof(block_hash, &receipt_proof.1);
                     executor.handle_incoming_receipts(ExecutorIncomingUnverifiedReceipts {
                         id,
                         receipt_proof: receipt_proof.clone(),

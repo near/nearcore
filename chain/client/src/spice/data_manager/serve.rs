@@ -196,8 +196,7 @@ impl SpiceDataServer {
     /// it gets, until a request would take it past its cap for the item; that request is counted
     /// and draws on the demoted budget, then on the unverified one. A request on the background
     /// lane is served while a budget it draws on is not spent, and charged to that budget the
-    /// larger of the bytes it gets and the item's encoded length. A witness counts as stored only
-    /// with the contract accesses of its chunk.
+    /// larger of the bytes it gets and the item's encoded length.
     fn serve_coded(
         &mut self,
         me: &AccountId,
@@ -235,14 +234,14 @@ impl SpiceDataServer {
         let Some(data) = self.policies.stored_data(coded_id) else {
             return Ok(ServeOutcome::NotStored);
         };
-        let item = match coded_id {
-            CodedId::ReceiptProof(id) => ServedCodedItem::ReceiptProof(id.clone()),
-            CodedId::Witness(chunk) => {
-                let Some(accesses) = self.policies.stored_accesses(chunk) else {
-                    return Ok(ServeOutcome::NotStored);
-                };
-                ServedCodedItem::Witness { chunk: chunk.clone(), accesses }
-            }
+        let item = match &data {
+            SpiceData::ReceiptProof(proof) => ServedCodedItem::ReceiptProof(
+                ReceiptProofId::from_shard_proof(*coded_id.block_hash(), &proof.1),
+            ),
+            SpiceData::StateWitness(witness) => ServedCodedItem::Witness {
+                chunk: witness.chunk_id().clone(),
+                accesses: witness.contract_accesses().iter().cloned().collect(),
+            },
         };
         let EncodedData { commitment, parts } =
             encode(&self.encoders.entry(chunk.producers), coded_id, &data)?;

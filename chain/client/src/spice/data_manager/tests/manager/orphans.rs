@@ -151,7 +151,10 @@ fn parts_for_a_block_whose_epoch_data_is_not_stored_are_rejected() {
     let mut store_update = chain.chain_store.store().store_update();
     store_update.chain_store_update().set_header_head(&header_head);
     store_update.commit();
-    let id = CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let id = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) },
+        ShardId::new(1),
+    );
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
 
     let result = manager.verify_from(&producers()[0], &id, &commitment, parts);
@@ -164,7 +167,10 @@ fn a_parked_receipt_proof_into_an_unknown_shard_is_not_wanted_when_its_block_is_
     let (chain, blocks) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain).manager;
     let (commitment, parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
-    let id = CodedId::receipt_proof(*blocks[0].hash(), ShardId::new(0), ShardId::new(42));
+    let id = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *blocks[0].hash(), shard_id: ShardId::new(0) },
+        ShardId::new(42),
+    );
     let sender = &producers()[0];
     let result = manager.receive_from(sender, &id, &commitment, parts.clone());
     assert_matches!(result, Ok(PartsOutcome::Collecting));
@@ -231,7 +237,10 @@ fn a_producer_whose_parked_parts_are_swept_can_park_its_next_push() {
         vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_MESSAGE_CHARGE + 1) as usize]
             .into_boxed_slice();
     filler.merkle_proof = vec![];
-    let unknown = CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(1), ShardId::new(1));
+    let unknown = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(1) },
+        ShardId::new(1),
+    );
     let result = manager.manager.receive_from(sender, &unknown, &commitment, vec![filler]);
     assert_matches!(result, Ok(PartsOutcome::Collecting));
     let next_id = receipt_id(&blocks[1], 1, 1);
@@ -373,7 +382,10 @@ fn sender_over_its_cap_gets_not_wanted_and_its_earlier_parts_still_decode_at_tri
         part.merkle_proof = vec![];
         vec![part]
     };
-    let unknown = CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let unknown = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) },
+        ShardId::new(1),
+    );
     let result = manager.manager.receive_from(sender, &unknown, &commitment, filler(room + 1));
     assert_matches!(result, Ok(PartsOutcome::NotWanted));
     let result = manager.manager.receive_from(sender, &unknown, &commitment, filler(room));
@@ -438,7 +450,10 @@ fn parts_reaching_age_limit_on_their_own_blocks_trigger_are_decoded() {
 fn parts_for_unknown_block_are_not_wanted_while_final_head_is_unreadable() {
     let (chain, _) = chain_with_blocks(1);
     let mut manager = TestManager::new(&chain);
-    let id = CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let id = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) },
+        ShardId::new(1),
+    );
     let (commitment, mut parts) = encode_to_wire(&encoder(), &receipt_data(0, 1));
     parts.truncate(DATA_PARTS);
     let mut store_update = manager.store.store_update();
