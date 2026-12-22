@@ -35,6 +35,7 @@ use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{Receipt, ReceiptOrigin, ReceiptToTxInfo};
 use near_primitives::shard_layout::{ShardLayout, get_block_shard_uid};
 use near_primitives::sharding::ShardChunk;
+use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::transaction::ExecutionOutcomeWithProof;
 use near_primitives::types::{
     AccountId, Balance, BlockHeight, BlockHeightDelta, EpochId, ShardId, ValidatorInfoIdentifier,
@@ -1102,16 +1103,32 @@ fn test_cloud_archival_multi_writer_disjoint_shards() {
     h.shutdown();
 }
 
+/// The first height whose state changes apply onto the epoch's snapshot, worked out from the
+/// archived data. A spice header names no height, so this looks for the block whose post-state
+/// it holds.
 fn snapshot_first_height(
     cloud_storage: &CloudStorage,
     epoch_id: EpochId,
     shard_id: ShardId,
 ) -> BlockHeight {
-    if cfg!(feature = "protocol_feature_spice") {
-        exec(cloud_storage.get_epoch_data(epoch_id)).unwrap().epoch_start_height() + 1
-    } else {
-        let header = get_state_header_for_epoch(cloud_storage, epoch_id, shard_id);
-        header.chunk_height_included().unwrap()
+    let header = get_state_header_for_epoch(cloud_storage, epoch_id, shard_id);
+    match &header {
+        ShardStateSyncResponseHeader::V1(_) | ShardStateSyncResponseHeader::V2(_) => {
+            header.chunk_height_included().unwrap()
+        }
+        ShardStateSyncResponseHeader::V3(_) => {
+            let epoch_start =
+                exec(cloud_storage.get_epoch_data(epoch_id)).unwrap().epoch_start_height();
+            let snapshot_height = (epoch_start..)
+                .find(|height| {
+                    let shard_data = cloud_storage.get_shard_data(*height, shard_id).unwrap();
+                    shard_data.is_some_and(|data| {
+                        *data.chunk_extra().state_root() == header.synced_state_root()
+                    })
+                })
+                .unwrap();
+            snapshot_height + 1
+        }
     }
 }
 
