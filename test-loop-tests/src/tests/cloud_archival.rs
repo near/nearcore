@@ -830,9 +830,6 @@ fn test_cloud_archival_batching_blob_per_batch() {
 }
 
 /// Verifies parity with genesis at height 0, where no height sits below genesis.
-#[ignore_spice(
-    "TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows."
-)]
 #[test]
 fn test_cloud_archival_genesis_at_height_zero() {
     let mut h = CloudArchiveHarness::builder().genesis_height(0).disable_gc().build();
@@ -850,7 +847,6 @@ fn test_cloud_archival_genesis_at_height_zero() {
 
 /// Verifies that a reader node can bootstrap from cloud storage using a
 /// state snapshot and per-block state deltas.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 // TODO(cloud_archival): assert the balance against a bootstrapped block once the
 // reader carries a chain head above genesis. The query resolves against that head,
@@ -1003,7 +999,6 @@ fn test_cloud_archival_multi_writer_same_shards() {
 /// A writer and an ordinary node tracking the same shards archive the same bytes, so one
 /// node's upload can be validated against another's. Anything a node measures for itself
 /// has to be dropped where the blob is built.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_two_nodes_archive_the_same_bytes() {
     // The parity walk below reads every height in its range, which gc would take. The
@@ -1021,7 +1016,6 @@ fn test_cloud_archival_two_nodes_archive_the_same_bytes() {
 /// The same agreement over a chain that skips blocks and drops chunks, so the rows a block
 /// implies and the rows a node stored can come apart. `ChunkHashesByHeight` is derived from
 /// the block rather than copied, and a wrong derivation shows here and not on a full chain.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_two_nodes_agree_across_gaps() {
     assert_eq!(CloudArchiveHarness::DEFAULT_EPOCH_LENGTH, 10);
@@ -1068,7 +1062,6 @@ fn test_cloud_archival_blob_drops_node_measurements() {
 
 /// Verifies that two writers with disjoint shard assignments together cover
 /// all shards.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_multi_writer_disjoint_shards() {
     let all_shard_uids = CloudArchiveHarness::all_shard_uids();
@@ -1385,7 +1378,7 @@ fn test_cloud_archival_bootstrap_anchors_on_the_nearest_snapshot() {
 /// Every block in a batch window is lost; the batch is uploaded with `None`
 /// at every height and archivization advances past the gap.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows."
+    "TODO(spice-test, cloud_archival): the archive does not carry the receipt rows spice writes for a shard without a new chunk."
 )]
 #[test]
 fn test_cloud_archival_fully_skipped_batch() {
@@ -1703,7 +1696,6 @@ fn test_cloud_archival_missing_chunks_one_shard() {
 /// The workload produces a receipt of every source, and the walk asserts each one
 /// occurred so no assertion here can pass vacuously.
 /// Assumes no chunk drops in the iterated window (every shard has a new chunk).
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_outcomes_and_receipts() {
     let gas_limit = Gas::from_teragas(300);
@@ -1869,9 +1861,6 @@ fn test_cloud_archival_reader_reconstructs_per_block_columns() {
 }
 
 /// Verifies that the reader's store holds the epoch-keyed columns that close an epoch.
-#[ignore_spice(
-    "TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows."
-)]
 #[test]
 fn test_cloud_archival_reader_reconstructs_epoch_columns() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -2644,7 +2633,6 @@ fn test_cloud_archival_recent_reader_refuses_a_store_without_state() {
 /// The recent reader holds its head at a shard the bucket carries no further, even
 /// though blocks and the other shards reach past it, and moves on once that shard is
 /// published again.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_recent_reader_waits_for_a_lagging_shard() {
     let held_shard = CloudArchiveHarness::all_shard_ids()[0];
@@ -2781,7 +2769,6 @@ fn test_cloud_archival_recent_reader_gc_stops_at_takeover() {
 
 /// A run of dropped heights straddles a batch edge, so one batch loses its tail and the
 /// next loses its head, and the recent reader walks both.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_skipped_run_across_batch_edge() {
     assert_eq!(CloudArchiveHarness::TEST_BATCH_SIZE, 4);
@@ -2889,7 +2876,6 @@ fn test_cloud_archival_reader_clears_forked_height() {
 
 /// The recent reader builds its aggregator rows on the row the RPC node hands over, across an
 /// epoch start, so `validators` matches the writer before, at and after that epoch start.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_recent_reader_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().disable_gc().build();
@@ -2925,7 +2911,6 @@ fn test_cloud_archival_recent_reader_validators_match_writer() {
 
 /// A recent reader handed a store without aggregator rows keeps pulling, has no `validators`
 /// data for the rest of that epoch, and matches the writer again from the next epoch start.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_recent_reader_resumes_validators_after_missing_rows() {
     let mut h = CloudArchiveHarness::builder().dont_take_over_rpc().disable_gc().build();
@@ -2958,7 +2943,6 @@ fn test_cloud_archival_recent_reader_resumes_validators_after_missing_rows() {
 
 /// A bootstrap that starts mid-epoch has no `validators` data before the first epoch start in
 /// its range, and matches the writer after it.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_bootstrap_mid_epoch_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -2985,7 +2969,6 @@ fn test_cloud_archival_bootstrap_mid_epoch_validators_match_writer() {
 
 /// A second bootstrap range on the same store builds its aggregator rows on the first range's
 /// rows, so `validators` matches the writer in the middle of the epoch.
-#[ignore_spice("TODO(spice-test, cloud_archival)")]
 #[test]
 fn test_cloud_archival_bootstrap_extended_mid_epoch_validators_match_writer() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
