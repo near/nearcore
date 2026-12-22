@@ -168,7 +168,7 @@ impl<'a> TestLoopNodeNetwork<'a> {
 
     /// From now on nothing travels between the node and `peers`, either way, answers included,
     /// except what production routes through other nodes or connections: state sync, spice data
-    /// and chunk part requests with their responses.
+    /// and chunk part requests with their responses. Spice endorsements are cut like the rest.
     pub fn disconnect(&self, peers: &[AccountId]) -> RuleHandle {
         self.rules.disconnect(self.account_id, peers)
     }
