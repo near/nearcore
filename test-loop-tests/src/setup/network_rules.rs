@@ -321,10 +321,8 @@ impl NetworkRules {
     /// Runs a message from `from` to `to` through the delivery rules of `to` that cover `from`,
     /// and says whether it reaches `to`. `request` is the request the message carries, or
     /// `None` for a message without one, such as an answer, which only the rules without a
-    /// matcher see. Delivery rules do not see state sync requests, which pick their destination
-    /// as they are sent, and see the answers to `BlockRequest` and `BlockHeadersRequest` only
-    /// as messages without a request. A `routed` message gets past the rules without a matcher,
-    /// which cut only the direct link.
+    /// matcher see. The answers to block, header and state sync requests are such messages. A
+    /// `routed` message gets past the rules without a matcher, which cut only the direct link.
     pub(crate) fn delivers(
         &self,
         from: &AccountId,
