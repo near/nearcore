@@ -227,6 +227,16 @@ fn extra_sync_block_hashes_without_sync_prev_block() {
 }
 
 #[test]
+fn extra_sync_block_hashes_at_genesis() {
+    init_test_logger();
+    let (chain, _, _, _) = setup(Clock::real());
+
+    // When genesis is the sync prev block, no block comes before it.
+    let genesis_hash = *chain.genesis().hash();
+    assert_eq!(chain.get_extra_sync_block_hashes(&genesis_hash).unwrap(), vec![]);
+}
+
+#[test]
 fn extra_sync_block_hashes_walks_back_to_min_height_included() {
     init_test_logger();
     let (mut chain, _, _, signer) = setup(Clock::real());

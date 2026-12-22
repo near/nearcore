@@ -464,11 +464,7 @@ impl Chain {
         let is_sync_block = block_hash == *sync_hash;
         let is_prev_block = block_hash == prev_hash;
         if !is_sync_block && !is_prev_block {
-            let extra_block_hashes =
-                self.get_extra_sync_block_hashes(&prev_hash).inspect_err(|err| {
-                    // State sync requests the block again once the error is gone.
-                    tracing::error!(target: "sync", ?err, ?block_hash, "cannot get extra sync block hashes, dropping block");
-                })?;
+            let extra_block_hashes = self.get_extra_sync_block_hashes(&prev_hash)?;
             tracing::trace!(target: "sync", ?extra_block_hashes, "receive_state_sync_block: extra block hashes for state sync");
             if !extra_block_hashes.contains(&block_hash) {
                 return Ok(());
@@ -543,6 +539,11 @@ impl Chain {
             Err(Error::DBNotFoundErr(_)) => return Ok(vec![]),
             Err(err) => return Err(err),
         };
+
+        // No block comes before genesis.
+        if sync_prev_block.header().is_genesis() {
+            return Ok(vec![]);
+        }
 
         if sync_prev_block.header().is_spice() {
             return self.get_spice_certification_window_hashes(&sync_prev_block);
