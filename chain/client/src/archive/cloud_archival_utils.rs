@@ -7,6 +7,7 @@ use near_primitives::errors::{EpochError, StorageError};
 use near_primitives::hash::CryptoHash;
 use near_primitives::sharding::ChunkHash;
 use near_primitives::state_part::StatePartId;
+use near_primitives::state_sync::ShardStateSyncResponseHeader;
 use near_primitives::types::{
     BlockHeight, EpochHeight, EpochId, RawStateChangesWithTrieKey, ShardId,
 };
@@ -507,7 +508,11 @@ pub async fn find_snapshot_at_or_before(
             // block left behind.
             // TODO(cloud_archival): stop here for a shard a resharding added, which is
             // reached by walking the recorded inverse changes down instead.
-            let first_height = header.chunk_height_included().unwrap_or(epoch_start_height + 1);
+            let first_height = match &header {
+                ShardStateSyncResponseHeader::V1(header) => header.chunk.header.height_included,
+                ShardStateSyncResponseHeader::V2(header) => header.chunk.height_included(),
+                ShardStateSyncResponseHeader::V3(_) => epoch_start_height + 1,
+            };
             if first_height <= height {
                 return Ok(SnapshotInfo { epoch_height, epoch_id, first_height });
             }
