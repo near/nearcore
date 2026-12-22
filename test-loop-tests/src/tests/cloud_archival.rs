@@ -830,7 +830,7 @@ fn test_cloud_archival_batching_blob_per_batch() {
 
 /// Verifies parity with genesis at height 0, where no height sits below genesis.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
+    "TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows."
 )]
 #[test]
 fn test_cloud_archival_genesis_at_height_zero() {
@@ -1277,11 +1277,8 @@ fn test_cloud_archival_bootstrap_snapshot_in_earlier_epoch() {
 }
 
 /// A range whose start sits below its own epoch's snapshot anchors on the epoch under it.
-/// An epoch snapshots its sync block, a few heights in, so that snapshot stands at a root
-/// the range's first height does not apply onto.
-#[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
-)]
+/// An epoch snapshots its sync block, so that snapshot stands at a root the range's first
+/// height does not apply onto.
 #[test]
 fn test_cloud_archival_bootstrap_below_its_epoch_snapshot() {
     let mut h = CloudArchiveHarness::builder().disable_gc().build();
@@ -1291,17 +1288,12 @@ fn test_cloud_archival_bootstrap_below_its_epoch_snapshot() {
     let shard_id = CloudArchiveHarness::all_shard_ids()[0];
     let shard_uid = CloudArchiveHarness::all_shard_uids()[0];
 
-    // Pin the corner: `start` sits below the snapshot of the epoch it falls in, so the
-    // snapshot has to resolve to an earlier one.
-    let (start, target) = (12, 18);
-    let start_epoch_id = epoch_id_at(&cloud_storage, start);
-    let own_snapshot_height = get_state_header_for_epoch(&cloud_storage, start_epoch_id, shard_id)
-        .chunk_height_included()
-        .unwrap();
-    assert!(
-        own_snapshot_height > start,
-        "h={start} must sit below its epoch's snapshot at h={own_snapshot_height}"
-    );
+    // Pin the corner: `start` sits right below the first height its own epoch's snapshot
+    // serves, so the snapshot has to resolve to an earlier one.
+    let start_epoch_id = epoch_id_at(&cloud_storage, 12);
+    let start = snapshot_first_height(&cloud_storage, start_epoch_id, shard_id) - 1;
+    let target = start + 6;
+    assert_eq!(epoch_id_at(&cloud_storage, start), start_epoch_id);
     let resolved_epoch_id =
         exec(find_snapshot_at_or_before(&cloud_storage, start, shard_id)).unwrap().epoch_id;
     assert_ne!(resolved_epoch_id, start_epoch_id, "the snapshot must resolve to an earlier epoch");
@@ -1526,7 +1518,7 @@ fn test_cloud_archival_bootstrap_with_missing_blocks_and_chunks() {
 /// the state snapshot is taken against, so state reconstruction must start that
 /// shard at an earlier height than the others.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
+    "intentional: a spice snapshot holds the state after the epoch's first block for every shard, so no shard starts below it."
 )]
 #[test]
 fn test_cloud_archival_anchor_below_sync_prev() {
@@ -1861,7 +1853,7 @@ fn test_cloud_archival_reader_reconstructs_per_block_columns() {
 
 /// Verifies that the reader's store holds the epoch-keyed columns that close an epoch.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
+    "TODO(spice-test, cloud_archival): the reader does not rebuild the spice ProcessedReceiptIds rows."
 )]
 #[test]
 fn test_cloud_archival_reader_reconstructs_epoch_columns() {
@@ -1907,7 +1899,7 @@ fn test_cloud_archival_reader_reconstructs_epoch_columns() {
 /// Verifies that the reader's store has a row per shard in the per-shard cold columns, at
 /// every height in the range.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
+    "TODO(spice-test, cloud_archival): spice nodes write no IncomingReceipts rows, which this test expects at every height."
 )]
 #[test]
 fn test_cloud_archival_reader_reconstructs_per_shard_columns() {
@@ -1969,7 +1961,7 @@ fn test_cloud_archival_reader_reconstructs_per_shard_columns() {
 /// activity, and that every outcome resolves to the transaction or receipt it came from.
 /// The test submits a cross-shard transfer before the range to populate them.
 #[ignore_spice(
-    "TODO(spice-test, cloud_archival): cloud archival bootstrap needs a chunk in the state sync header, which spice headers do not carry."
+    "TODO(spice-test, cloud_archival): spice chunks carry no outgoing receipts, which this test uses to find the Receipts rows."
 )]
 #[test]
 fn test_cloud_archival_reader_reconstructs_per_shard_data_columns() {
