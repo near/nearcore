@@ -8,6 +8,10 @@
 //! [`crate::VM::set_compile_priority`]); the daemon's worker checkout then
 //! serves the most urgent waiter first.
 //!
+//! Callers that need the same contract share one compilation. It takes over the
+//! priority of the most urgent of them, even if it is already waiting for a
+//! worker (see `compiler_daemon::SharedPriority`).
+//!
 //! The default is [`CompilePriority::Critical`]: callers on the block-production
 //! hot path need no annotation (a forgotten one is never starved), and only the
 //! known background/interactive entry points opt down.

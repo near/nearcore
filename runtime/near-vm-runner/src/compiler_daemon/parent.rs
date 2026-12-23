@@ -6,7 +6,8 @@
 //! when all workers are busy.
 //!
 //! Worker checkout is priority-ordered: when a worker frees up, the most urgent
-//! waiting caller is served first (see [`CompilePriority`]).
+//! waiting caller is served first (see [`CompilePriority`]). The priority of a
+//! waiting caller can be raised (see [`SharedPriority`]).
 
 use super::protocol::{
     COMPILER_DAEMON_STACK_SIZE_ENV, COMPILER_DAEMON_THREADS_ENV, CompileRequest, DaemonStartup,
@@ -32,6 +33,7 @@ use std::borrow::Cow;
 #[cfg(feature = "test_features")]
 use std::cell::Cell;
 use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult};
+use std::mem::replace;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -96,6 +98,34 @@ pub fn set_daemon_pool_size(size: usize) {
 /// Returns true if a daemon binary has been configured via `set_daemon_binary`.
 pub fn is_daemon_configured() -> bool {
     DAEMON_BINARY.get().is_some()
+}
+
+/// Priority of one compilation, shared by the caller that runs it and the
+/// callers that wait for its result.
+///
+/// The compilation is as urgent as the most urgent of these callers. Therefore,
+/// the priority can only be raised.
+pub struct SharedPriority(Mutex<CompilePriority>);
+
+impl SharedPriority {
+    pub fn new(priority: CompilePriority) -> Self {
+        Self(Mutex::new(priority))
+    }
+
+    /// Raise the priority to `priority`, unless it is already as urgent.
+    ///
+    /// A compilation that is waiting for a worker continues to wait with the new
+    /// priority. Does nothing if no daemon is configured, because compilations
+    /// inside the neard process do not wait for a worker.
+    pub fn raise(&self, priority: CompilePriority) {
+        if is_daemon_configured() {
+            get_or_init_pool().raise_priority(self, priority);
+        }
+    }
+
+    fn get(&self) -> CompilePriority {
+        *self.0.lock()
+    }
 }
 
 type CompileResult = Result<Vec<u8>, String>;
@@ -388,15 +418,23 @@ struct DaemonPool {
 
 impl DaemonPool {
     /// Block until a worker is available.
-    fn checkout(&self, priority: CompilePriority) -> Result<DaemonProcess, String> {
-        let idx = priority.index();
+    fn checkout(&self, shared_priority: &SharedPriority) -> Result<DaemonProcess, String> {
         let mut inner = self.inner.lock();
+        let mut idx = shared_priority.get().index();
         // Register before inspecting capacity so a newly arriving lower-priority
         // caller cannot steal a worker from an already-waiting higher-priority
         // caller while the latter is waking up.
         inner.waiters[idx] += 1;
 
         loop {
+            // Move to another wait queue if the priority was raised meanwhile.
+            let priority = shared_priority.get();
+            if priority.index() != idx {
+                inner.waiters[idx] -= 1;
+                idx = priority.index();
+                inner.waiters[idx] += 1;
+            }
+
             if !priority_may_checkout(priority, &inner.waiters) {
                 self.avail[idx].wait(&mut inner);
                 continue;
@@ -456,6 +494,20 @@ impl DaemonPool {
 
             // 3. All permits in use and none idle: wait on our priority.
             self.avail[idx].wait(&mut inner);
+        }
+    }
+
+    /// See [`SharedPriority::raise`].
+    fn raise_priority(&self, shared_priority: &SharedPriority, priority: CompilePriority) {
+        // Hold the pool lock so that `checkout` cannot read the old priority and
+        // then start to wait after the notification.
+        let _inner = self.inner.lock();
+        let mut current = shared_priority.0.lock();
+        if priority.index() < current.index() {
+            let old = replace(&mut *current, priority);
+            // Other callers can wait in the same queue, so notify all of them to
+            // reach the one that has to move.
+            self.avail[old.index()].notify_all();
         }
     }
 
@@ -566,7 +618,7 @@ fn get_or_init_pool() -> &'static DaemonPool {
 /// isolation before the node starts serving requests.
 pub fn start_daemon() -> Result<DaemonStatus, String> {
     let pool = get_or_init_pool();
-    let worker = pool.checkout(CompilePriority::Critical)?;
+    let worker = pool.checkout(&SharedPriority::new(CompilePriority::Critical))?;
     let status = worker.status().clone();
     Lease { pool, worker: Some(worker) }.check_in();
     Ok(status)
@@ -578,12 +630,13 @@ pub fn start_daemon() -> Result<DaemonStatus, String> {
 /// contains failures which prevented the compiler worker from returning a
 /// compilation result.
 ///
-/// Blocks if all workers are busy and serves waiting callers by priority.
+/// Blocks if all workers are busy and serves waiting callers by priority. Another
+/// thread can raise `priority` while this function waits for a worker.
 /// Panics if no daemon binary has been configured via `set_daemon_binary`.
 pub fn compile_in_subprocess(
     prepared_code: &[u8],
     limit_config: &LimitConfig,
-    priority: CompilePriority,
+    priority: &SharedPriority,
     wasmtime_version: WasmtimeVersion,
 ) -> Result<Result<Vec<u8>, CompilationError>, VMRunnerError> {
     let request = CompileRequest {
@@ -665,6 +718,37 @@ pub struct WorkerPoolState {
 pub fn worker_pool_state() -> WorkerPoolState {
     let inner = get_or_init_pool().inner.lock();
     WorkerPoolState { live: inner.live, idle: inner.idle.len() }
+}
+
+/// Number of callers waiting for a worker with the given priority.
+#[cfg(feature = "test_features")]
+pub fn waiting_callers(priority: CompilePriority) -> usize {
+    get_or_init_pool().inner.lock().waiters[priority.index()]
+}
+
+/// All workers of the pool, checked out by a test.
+#[cfg(feature = "test_features")]
+#[must_use]
+pub struct OccupiedWorkers(Vec<Lease>);
+
+#[cfg(feature = "test_features")]
+impl OccupiedWorkers {
+    /// Return the workers to the pool.
+    pub fn release(self) {
+        for lease in self.0 {
+            lease.check_in();
+        }
+    }
+}
+
+/// Check out all workers, so that every compilation has to wait for a worker
+/// until [`OccupiedWorkers::release`].
+#[cfg(feature = "test_features")]
+pub fn occupy_all_workers() -> OccupiedWorkers {
+    let pool = get_or_init_pool();
+    let priority = SharedPriority::new(CompilePriority::Critical);
+    let checkout = || Lease { pool, worker: Some(pool.checkout(&priority).unwrap()) };
+    OccupiedWorkers((0..pool.max_workers).map(|_| checkout()).collect())
 }
 
 #[cfg(test)]
