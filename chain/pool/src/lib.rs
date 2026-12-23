@@ -135,6 +135,20 @@ impl TransactionPool {
         }
     }
 
+    /// Inserts a transaction that another pool of this node held until now. Unlike
+    /// `insert_transaction`, it ignores the size limit: the transaction already takes space in this
+    /// node, and refusing it would lose it. The pool may end up over its limit, and then refuses new
+    /// transactions until it shrinks. Does nothing if the transaction is already in the pool.
+    pub fn insert_moved_transaction(
+        &mut self,
+        validated_tx: impl Into<ValidatedTransactionEnvelope>,
+    ) {
+        match validated_tx.into() {
+            ValidatedTransactionEnvelope::Signed(tx) => self.signed.insert(tx, None),
+            ValidatedTransactionEnvelope::Unsigned(ecc) => self.eccs.insert(ecc, None),
+        };
+    }
+
     /// Puts back transactions that were taken out of the pool, e.g. because their chunk missed a
     /// block. They are expected in the order of arrival. ECCs go ahead of everything
     /// waiting for their contract, including ECCs put back earlier, and keep their order among
@@ -147,6 +161,14 @@ impl TransactionPool {
         &mut self,
         validated_txs: impl IntoIterator<Item = impl Into<ValidatedTransactionEnvelope>>,
     ) -> usize {
+        self.reintroduce(validated_txs, true)
+    }
+
+    fn reintroduce(
+        &mut self,
+        validated_txs: impl IntoIterator<Item = impl Into<ValidatedTransactionEnvelope>>,
+        enforce_size_limit: bool,
+    ) -> usize {
         let mut signed_txs = vec![];
         let mut eccs = vec![];
         for validated_tx in validated_txs {
@@ -156,13 +178,13 @@ impl TransactionPool {
             }
         }
 
-        let signed_size_limit = self.signed_size_limit();
+        let signed_size_limit = if enforce_size_limit { self.signed_size_limit() } else { None };
         let reintroduced_signed_txs = signed_txs
             .into_iter()
             .map(|tx| self.signed.insert(tx, signed_size_limit))
             .filter(|result| *result != InsertTransactionResult::NoSpaceLeft)
             .count();
-        let ecc_size_limit = self.ecc_size_limit();
+        let ecc_size_limit = if enforce_size_limit { self.ecc_size_limit() } else { None };
         let reintroduced_eccs = self.eccs.reintroduce_items(eccs, ecc_size_limit);
         reintroduced_signed_txs + reintroduced_eccs
     }
@@ -172,13 +194,17 @@ impl TransactionPool {
     /// the prepared ones. That keeps the arrival order of ECCs: in a group, the skipped ones were
     /// taken before the prepared one. Returns the number of prepared transactions that were added
     /// or are already present in the pool.
+    ///
+    /// The size limit does not apply. The pool stays locked while a chunk is prepared, so this
+    /// only restores what it held before, which can be over the limit after
+    /// `insert_moved_transaction`.
     pub fn reintroduce_prepared(
         &mut self,
         prepared: impl IntoIterator<Item = impl Into<ValidatedTransactionEnvelope>>,
         skipped: impl IntoIterator<Item = impl Into<ValidatedTransactionEnvelope>>,
     ) -> usize {
-        let reintroduced = self.reintroduce_transactions(prepared);
-        self.reintroduce_transactions(skipped);
+        let reintroduced = self.reintroduce(prepared, false);
+        self.reintroduce(skipped, false);
         reintroduced
     }
 
@@ -1455,6 +1481,40 @@ mod tests {
         assert_eq!(pool.reintroduce_transactions(transactions), 2);
 
         assert_eq!(drain(&mut pool), vec![Drained::Signed(vec![1, 2])]);
+    }
+
+    /// A pool can be over its limit after resharding. Preparing a chunk takes transactions out of it
+    /// and puts them back, and none of them may be lost on the way.
+    #[test]
+    fn test_reintroduce_prepared_to_a_pool_over_its_limit() {
+        let transactions = signed_txs("alice.near", 1, 3);
+        let eccs = [ecc("a.near", 1, 8), ecc("a.near", 2, 8), ecc("a.near", 3, 8)];
+        let limit = transactions[0].wire_size() + eccs[0].get_size();
+        let mut pool = TransactionPool::new(TEST_SEED, Some(limit), "");
+        transactions.into_iter().for_each(|tx| pool.insert_moved_transaction(tx));
+        eccs.into_iter().for_each(|ecc| pool.insert_moved_transaction(ecc));
+        let size = pool.transaction_size();
+        assert!(size > limit);
+
+        let mut iter = pool.pool_iterator();
+        let group = iter.next_signed().unwrap();
+        let (skipped_tx, prepared_tx) = (group.next().unwrap(), group.next().unwrap());
+        let group = iter.next_ecc().unwrap();
+        let (skipped_ecc, prepared_ecc) = (group.next().unwrap(), group.next().unwrap());
+        drop(iter);
+        let prepared: Vec<ValidatedTransactionEnvelope> =
+            vec![prepared_tx.into(), prepared_ecc.into()];
+        let skipped: Vec<ValidatedTransactionEnvelope> =
+            vec![skipped_tx.into(), skipped_ecc.into()];
+        assert_eq!(pool.reintroduce_prepared(prepared, skipped), 2);
+
+        assert_eq!(pool.transaction_size(), size);
+        // The limit still holds for transactions that are new to the node.
+        let new_ecc = ecc("a.near", 4, 8);
+        assert_eq!(pool.insert_transaction(new_ecc), InsertTransactionResult::NoSpaceLeft);
+        let mut groups = drain(&mut pool);
+        groups.sort_by_key(|group| !is_signed(group));
+        assert_eq!(groups, vec![Drained::Signed(vec![1, 2, 3]), Drained::Eccs(vec![1, 2, 3])]);
     }
 
     /// A copy of a call, and the same call with a state init: one call to the pool, of two sizes.
