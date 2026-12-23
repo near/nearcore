@@ -365,12 +365,13 @@ class RosettaRPC:
             block_id = block_identifier(block_id)
             block = self.rpc('/block', block_identifier=block_id)['block']
 
-            # Order of transactions on the list is not guaranteed so normalize
-            # it by sorting by hash.
-            # TODO(mina86): Verify that this is still true.
-            block.get(
-                'transactions',
-                []).sort(key=lambda tx: tx['transaction_identifier']['hash'])
+            # Sorted by identifier string: block events, receipt:<hash>, tx:<hash>.
+            transaction_hashes = [
+                tx['transaction_identifier']['hash']
+                for tx in block.get('transactions', [])
+            ]
+            assert transaction_hashes == sorted(transaction_hashes), (
+                transaction_hashes)
 
             return block
 
