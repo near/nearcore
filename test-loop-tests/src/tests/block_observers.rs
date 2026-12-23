@@ -128,6 +128,31 @@ fn test_slowest_node_source_skips_killed_nodes() {
 }
 
 #[test]
+fn test_slowest_node_source_skips_events_without_live_nodes() {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new().build();
+    let num_calls = Rc::new(Cell::new(0));
+    {
+        let num_calls = num_calls.clone();
+        env.on_each_block(BlockSource::SlowestNode, move |_block| {
+            num_calls.set(num_calls.get() + 1);
+            ControlFlow::Continue(())
+        });
+    }
+    let node_state = env.kill_node(&env.node_datas[0].identifier);
+    env.test_loop.send_adhoc_event("event without live nodes".to_string(), |_data| {});
+
+    env.test_loop.run_for(Duration::seconds(3));
+
+    assert_eq!(num_calls.get(), 0);
+
+    let restarted_node_index = env.restart_node("restarted_node", node_state);
+    env.node_runner(restarted_node_index).run_for_number_of_blocks(3);
+
+    assert!(num_calls.get() > 0);
+}
+
+#[test]
 fn test_block_observers_follow_restarted_nodes() {
     init_test_logger();
     let mut env = TestLoopBuilder::new().enable_rpc().build();
