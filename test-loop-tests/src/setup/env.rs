@@ -169,15 +169,8 @@ impl TestLoopEnv {
     /// Returns the index of the new node in `node_datas`. The stopped node keeps its own entry.
     pub fn restart_node(&mut self, new_identifier: &str, node_state: NodeSetupState) -> usize {
         // setup_client handles adding the account_id and peer_id details to network_shared_state
-        let mut node_data =
+        let node_data =
             setup_client(new_identifier, &mut self.test_loop, node_state, &self.shared_state);
-        // The endorsement-delay rule of the account outlives the killed node and reads its
-        // delay, so the restarted node shares it rather than starting from zero.
-        if let Some(previous) =
-            self.node_datas.iter().rev().find(|data| data.account_id == node_data.account_id)
-        {
-            node_data.endorsement_delay = previous.endorsement_delay.clone();
-        }
         self.node_datas.push(node_data);
         let set_up_nodes = self.test_loop.data.get(&self.shared_state.node_datas);
         assert_eq!(set_up_nodes.len(), self.node_datas.len(), "nodes set up outside the env");

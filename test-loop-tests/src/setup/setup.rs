@@ -609,6 +609,17 @@ pub fn setup_client(
     let jsonrpc_transport: Arc<dyn RpcTransport> =
         Arc::new(TestLoopRpcTransport::new(jsonrpc_router));
 
+    // The endorsement-delay rule of the account outlives a killed node and reads its delay, so a
+    // restarted node shares it rather than starting from zero.
+    let endorsement_delay = test_loop
+        .data
+        .get(&shared_state.node_datas)
+        .iter()
+        .rev()
+        .find(|data| data.account_id == account_id)
+        .map(|previous| previous.endorsement_delay.clone())
+        .unwrap_or_default();
+
     let node_data = NodeExecutionData {
         identifier: identifier.into(),
         account_id,
@@ -633,7 +644,7 @@ pub fn setup_client(
         jsonrpc_transport,
         sharded_rpc_pool,
         store_config,
-        endorsement_delay: Default::default(),
+        endorsement_delay,
         pending_nonces: Default::default(),
     };
 
