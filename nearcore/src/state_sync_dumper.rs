@@ -632,7 +632,7 @@ impl StateDumper {
 
             if !chain_store
                 .are_chunks_certified(&sync_hash, tracked_shard_uids.iter().map(ShardUId::shard_id))
-                || !chain_store.are_chunks_applied(&sync_hash, tracked_shard_uids)?
+                || !chain_store.are_chunks_applied(&sync_hash, tracked_shard_uids)
             {
                 return Ok(None);
             }
