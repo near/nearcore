@@ -20,6 +20,7 @@
     "start": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test:epoch-observations": "node --experimental-transform-types --test tests/epochValidatorObservations.test.mjs",
     "lint": "eslint . && prettier --check src",
     "fix": "eslint . --fix && prettier --write src"
   },
