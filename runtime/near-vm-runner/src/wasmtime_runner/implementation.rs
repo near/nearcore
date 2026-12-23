@@ -4,6 +4,7 @@
 use super::{WASMTIME_VERSION, apply_version_specific_config, compilation_strategy, wasmtime};
 use crate::cache::get_contract_cache_key;
 use crate::compile_priority::CompilePriority;
+use crate::compiler_daemon::SharedPriority;
 use crate::errors::ContractPrecompilatonResult;
 use crate::logic::errors::{
     CacheError, CompilationError, FunctionCallError, MethodResolveError, VMLogicError,
@@ -108,7 +109,15 @@ pub(crate) enum CachedArtifact {
 /// of the same contract by multiple threads (e.g. precompile_contracts and
 /// validate_chunk_state_witness).
 pub(crate) struct CompilationLockMap {
-    inner: DashMap<CryptoHash, Arc<Mutex<()>>>,
+    inner: DashMap<CryptoHash, Arc<CompilationLock>>,
+}
+
+struct CompilationLock {
+    mutex: Mutex<()>,
+    /// Priority of the compilation that runs under `mutex`. Callers that block
+    /// on `mutex` raise it to their own priority. Otherwise, a critical caller
+    /// would wait for as long as a background compilation waits for a worker.
+    priority: SharedPriority,
 }
 
 impl CompilationLockMap {
@@ -122,9 +131,13 @@ impl CompilationLockMap {
         self.inner.contains_key(key)
     }
 
-    fn entry(&self, key: CryptoHash) -> CompilationGuard<'_> {
-        let mutex = self.inner.entry(key).or_default().clone();
-        CompilationGuard { key, map: self, mutex }
+    fn entry(&self, key: CryptoHash, priority: CompilePriority) -> CompilationGuard<'_> {
+        let new_lock = || {
+            let priority = SharedPriority::new(priority);
+            Arc::new(CompilationLock { mutex: Mutex::new(()), priority })
+        };
+        let shared = Arc::clone(&self.inner.entry(key).or_insert_with(new_lock));
+        CompilationGuard { key, map: self, shared, priority }
     }
 }
 
@@ -132,16 +145,22 @@ impl CompilationLockMap {
 struct CompilationGuard<'a> {
     key: CryptoHash,
     map: &'a CompilationLockMap,
-    mutex: Arc<Mutex<()>>,
+    shared: Arc<CompilationLock>,
+    /// Priority of the caller, as opposed to `shared.priority`.
+    priority: CompilePriority,
 }
 
 impl CompilationGuard<'_> {
     fn lock(&self) -> MutexGuard<'_, ()> {
-        self.mutex.lock()
+        // Raise before blocking, so that it applies to the current lock holder.
+        self.shared.priority.raise(self.priority);
+        self.shared.mutex.lock()
     }
 
     fn try_lock(&self) -> Option<MutexGuard<'_, ()>> {
-        self.mutex.try_lock()
+        let guard = self.shared.mutex.try_lock()?;
+        self.shared.priority.raise(self.priority);
+        Some(guard)
     }
 }
 
@@ -583,10 +602,19 @@ impl WasmtimeVM {
         hasher.finish()
     }
 
-    #[tracing::instrument(target = "vm", level = "debug", "WasmtimeVM::compile_uncached", skip_all)]
+    #[cfg(test)]
     pub(crate) fn compile_uncached(
         &self,
         code: &ContractCode,
+    ) -> Result<CachedArtifact, VMRunnerError> {
+        self.compile_uncached_with_priority(code, &SharedPriority::new(self.priority))
+    }
+
+    #[tracing::instrument(target = "vm", level = "debug", "WasmtimeVM::compile_uncached", skip_all)]
+    fn compile_uncached_with_priority(
+        &self,
+        code: &ContractCode,
+        priority: &SharedPriority,
     ) -> Result<CachedArtifact, VMRunnerError> {
         let start = std::time::Instant::now();
         let daemon_configured = compiler_daemon::is_daemon_configured();
@@ -604,7 +632,7 @@ impl WasmtimeVM {
             let result = compiler_daemon::compile_in_subprocess(
                 &prepared_code,
                 &self.config.limit_config,
-                self.priority,
+                priority,
                 WASMTIME_VERSION,
             );
             let serialized = match result {
@@ -668,7 +696,8 @@ impl WasmtimeVM {
     /// Compile a contract and store the result in the cache. Blocks on the
     /// per-key compilation lock while another thread is compiling the same
     /// contract — use when the caller needs the artifact (synchronous apply
-    /// path, foreground pipelining).
+    /// path, foreground pipelining). The other thread's compilation then takes
+    /// over the priority of this caller if it is more urgent.
     fn compile_and_cache(
         &self,
         code: &ContractCode,
@@ -682,8 +711,8 @@ impl WasmtimeVM {
         if let Some(compiled) = read_cache(cache, &key)? {
             return Ok(compiled);
         }
-        let entry = compilation_locks().entry(key);
-        self.compile_and_persist(key, code, cache, entry.lock())
+        let entry = compilation_locks().entry(key, self.priority);
+        self.compile_and_persist(key, code, cache, &entry.shared.priority, entry.lock())
     }
 
     #[tracing::instrument(
@@ -704,7 +733,7 @@ impl WasmtimeVM {
         if cache.has(&key).map_err(CacheError::ReadError)? {
             return Ok(None);
         }
-        let entry = compilation_locks().entry(key);
+        let entry = compilation_locks().entry(key, self.priority);
         let Some(guard) = entry.try_lock() else {
             tracing::trace!(
                 target: "vm",
@@ -713,7 +742,7 @@ impl WasmtimeVM {
             );
             return Ok(None);
         };
-        self.compile_and_persist(key, code, cache, guard).map(Some)
+        self.compile_and_persist(key, code, cache, &entry.shared.priority, guard).map(Some)
     }
 
     /// Inner Double-Checked-Lock: re-check + actual compile + cache write.
@@ -722,6 +751,7 @@ impl WasmtimeVM {
         key: CryptoHash,
         code: &ContractCode,
         cache: &dyn ContractRuntimeCache,
+        priority: &SharedPriority,
         _lock_guard: MutexGuard<'_, ()>,
     ) -> Result<CachedArtifact, VMRunnerError> {
         // The cache may have been populated while we waited on the per-key lock.
@@ -730,7 +760,7 @@ impl WasmtimeVM {
         }
         // Failures which prevent compilation from returning a result propagate
         // without producing a cache record.
-        let artifact = self.compile_uncached(code)?;
+        let artifact = self.compile_uncached_with_priority(code, priority)?;
         let record = CompiledContractInfo {
             wasm_bytes: code.code().len() as u64,
             compiled: match &artifact {
