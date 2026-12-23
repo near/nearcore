@@ -144,11 +144,6 @@ impl MessageDiscriminant {
         }
     }
 
-    /// Returns the raw integer value of the discriminant as an integer value.
-    pub fn raw_discriminant(&self) -> u32 {
-        self.discriminant
-    }
-
     /// Whether this discriminant marks a traditional `SignedTransaction`.
     pub fn is_transaction(&self) -> bool {
         // Backwards compatibility with transaction that were defined before this standard:

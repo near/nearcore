@@ -339,6 +339,8 @@ fn spawn_spice_actors(
         network_adapter,
         validator_signer,
         spice_core_writer_adapter.as_sender(),
+        spice_data_distributor_adapter.as_sender(),
+        spice_chunk_validator_adapter.as_sender(),
         ApplyChunksSpawner::default(),
     );
     let spice_chunk_validator_addr = actor_system.spawn_tokio_actor(spice_chunk_validator_actor);
@@ -444,7 +446,7 @@ pub async fn start_with_config_and_synchronization_impl(
             .map_err(anyhow::Error::msg)
             .context("failed to start compiler daemon")?;
         tracing::info!(
-            compatibility_hash = status.compiler_compatibility_hash,
+            compatibility_hashes = ?status.compiler_compatibility_hashes,
             isolation = ?status.isolation,
             "compiler daemon worker is ready"
         );

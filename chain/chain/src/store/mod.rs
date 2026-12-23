@@ -213,31 +213,6 @@ pub trait ChainStoreAccess {
         }
     }
 
-    /// Get epoch id of the last block with existing chunk for the given shard id.
-    fn get_epoch_id_of_last_block_with_chunk(
-        &self,
-        epoch_manager: &dyn EpochManagerAdapter,
-        hash: &CryptoHash,
-        shard_id: ShardId,
-    ) -> Result<EpochId, Error> {
-        let mut candidate_hash = *hash;
-        let block_header = self.get_block_header(&candidate_hash)?;
-        let shard_layout = epoch_manager.get_shard_layout(block_header.epoch_id())?;
-        let mut shard_id = shard_id;
-        let mut shard_index = shard_layout.get_shard_index(shard_id)?;
-        loop {
-            let block_header = self.get_block_header(&candidate_hash)?;
-            if *block_header.chunk_mask().get(shard_index).ok_or(Error::InvalidShardId(shard_id))? {
-                break Ok(*block_header.epoch_id());
-            }
-            candidate_hash = *block_header.prev_hash();
-            let shard_info =
-                epoch_manager.get_prev_shard_infos(&candidate_hash, vec![shard_id])?[0];
-            shard_id = shard_info.shard_id();
-            shard_index = shard_info.shard_index();
-        }
-    }
-
     fn get_current_epoch_sync_hash(&self, epoch_id: &EpochId) -> Option<CryptoHash>;
 }
 

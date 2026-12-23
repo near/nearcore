@@ -2344,27 +2344,30 @@ pub fn ml_dsa_verify(
     public_key_len: u64,
     public_key_ptr: u64,
 ) -> Result<u64> {
-    use near_crypto::{MlDsa65PublicKey, MlDsa65Signature, PublicKey, Signature};
+    use near_crypto::{
+        InvalidLength, ML_DSA_65_PUBLIC_KEY_LENGTH, ML_DSA_65_SIGNATURE_LENGTH, ParseKeyError,
+        ParseSignatureError, ml_dsa_65_verify,
+    };
 
     ctx.result_state.gas_counter.pay_base(ml_dsa_verify_base)?;
 
-    let signature = {
-        let vec = get_memory_or_register(
-            &mut ctx.result_state.gas_counter,
-            memory,
-            &ctx.registers,
-            signature_ptr,
-            signature_len,
-        )?;
-        match MlDsa65Signature::try_from(&vec[..]) {
-            Ok(signature) => Signature::MLDSA65(signature),
-            Err(err) => {
-                return Err(VMLogicError::HostError(HostError::MlDsaVerifyInvalidInput {
-                    msg: err.to_string(),
-                }));
-            }
-        }
-    };
+    let signature_slice = get_memory_or_register(
+        &mut ctx.result_state.gas_counter,
+        memory,
+        &ctx.registers,
+        signature_ptr,
+        signature_len,
+    )?;
+    let signature: &[u8; ML_DSA_65_SIGNATURE_LENGTH] =
+        signature_slice.try_into().map_err(|_| {
+            VMLogicError::HostError(HostError::MlDsaVerifyInvalidInput {
+                msg: ParseSignatureError::from(InvalidLength {
+                    expected: ML_DSA_65_SIGNATURE_LENGTH,
+                    received: signature_slice.len(),
+                })
+                .to_string(),
+            })
+        })?;
 
     let message = get_memory_or_register(
         &mut ctx.result_state.gas_counter,
@@ -2375,25 +2378,25 @@ pub fn ml_dsa_verify(
     )?;
     ctx.result_state.gas_counter.pay_per(ml_dsa_verify_byte, message.len() as u64)?;
 
-    let public_key = {
-        let vec = get_memory_or_register(
-            &mut ctx.result_state.gas_counter,
-            memory,
-            &ctx.registers,
-            public_key_ptr,
-            public_key_len,
-        )?;
-        match MlDsa65PublicKey::try_from(&vec[..]) {
-            Ok(public_key) => PublicKey::MLDSA65(public_key),
-            Err(err) => {
-                return Err(VMLogicError::HostError(HostError::MlDsaVerifyInvalidInput {
-                    msg: err.to_string(),
-                }));
-            }
-        }
-    };
+    let public_key_slice = get_memory_or_register(
+        &mut ctx.result_state.gas_counter,
+        memory,
+        &ctx.registers,
+        public_key_ptr,
+        public_key_len,
+    )?;
+    let public_key: &[u8; ML_DSA_65_PUBLIC_KEY_LENGTH] =
+        public_key_slice.try_into().map_err(|_| {
+            VMLogicError::HostError(HostError::MlDsaVerifyInvalidInput {
+                msg: ParseKeyError::from(InvalidLength {
+                    expected: ML_DSA_65_PUBLIC_KEY_LENGTH,
+                    received: public_key_slice.len(),
+                })
+                .to_string(),
+            })
+        })?;
 
-    Ok(signature.verify(&message, &public_key) as u64)
+    Ok(ml_dsa_65_verify(signature, message, public_key) as u64)
 }
 
 /// Consume gas. Counts both towards `burnt_gas` and `used_gas`.
@@ -4021,6 +4024,11 @@ pub fn promise_batch_action_add_gas_key_with_function_call(
 
 /// Appends `Stake` action to the batch of actions for the given promise pointed by
 /// `promise_idx`.
+///
+/// The public key is a borsh-encoded Ed25519 key. From `PostQuantumCheckpoints` it can also have the
+/// encoding of a SECP256K1 key, whose 64 bytes are an Ed25519 key followed by the hash of the
+/// validator's ML-DSA-65 key. The host function itself does not tell the two apart, the stake
+/// action is validated when its receipt is created.
 ///
 /// # Errors
 ///

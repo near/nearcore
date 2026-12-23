@@ -11,9 +11,8 @@ use near_primitives::types::{AccountId, Nonce};
 /// In particular, checks that storage gas costs are computed correctly during
 /// resharding. Caught a bug with invalid storage costs computed during flat
 /// storage resharding.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_storage_operations() {
     let sender_account: AccountId = "account1".parse().unwrap();
     let account_in_parent: AccountId = "account4".parse().unwrap();
@@ -27,9 +26,8 @@ fn slow_test_resharding_v3_storage_operations() {
     test_resharding_v3_base(params);
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_gas_key() {
     let left_account: AccountId = "account4".parse().unwrap();
     let right_account: AccountId = "account7".parse().unwrap();
@@ -77,18 +75,16 @@ fn slow_test_resharding_v3_gas_key() {
     test_resharding_v3_base(params);
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_load_memtrie() {
     let params =
         TestReshardingParametersBuilder::default().load_memtries_for_tracked_shards(false).build();
     test_resharding_v3_base(params);
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_slower_post_processing_tasks() {
     // When there's a resharding task delay and single-shard tracking, the delay might be pushed out
     // even further because the resharding task might have to wait for the state snapshot to be made
@@ -102,9 +98,8 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
     let params = TestReshardingParametersBuilder::default()
         .shuffle_shard_assignment_for_chunk_producers(true)

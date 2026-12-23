@@ -105,7 +105,7 @@ ignore = [
     # function was called by the embedder instead of by wasm, e.g. a contract
     # method that is a re-export of an imported host function. Nearcore does
     # call `Caller::get_module_export` (`get_memory` in
-    # `runtime/near-vm-runner/src/wasmtime_runner/mod.rs`), but only while the
+    # `runtime/near-vm-runner/src/wasmtime_runner/implementation.rs`), but only while the
     # memory export is still unresolved, and it is resolved on the real instance
     # right after instantiation, before any contract method is called. The
     # preparation step guarantees that the `memory` export is a memory. Covered
@@ -141,6 +141,13 @@ ignore = [
     # (`max_contract_size`). A contract that expands to that much machine code
     # is unknown to us at this time.
     "RUSTSEC-2026-0637",
+    # RUSTSEC-2026-0691: a nested wasm call on an async fiber gets a fresh stack
+    # limit. Nearcore builds Wasmtime without async support and without the
+    # component model, so the host never re-enters wasm on a fiber.
+    "RUSTSEC-2026-0691",
+    # RUSTSEC-2026-0693: GC on another thread misses wasm stack roots. Nearcore
+    # builds Wasmtime without the `gc` feature and turns GC off in the config.
+    "RUSTSEC-2026-0693",
 
     # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained. Reached only through
     # serde_yaml (itself marked deprecated upstream; latest is 0.9.34+deprecated),

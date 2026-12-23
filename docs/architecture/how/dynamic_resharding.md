@@ -267,19 +267,17 @@ The parent shard's memtrie must be loaded when resharding executes (checked at `
 
 ### General Resharding TODOs (May Affect Dynamic Resharding)
 
-4. **`chain/client/src/stateless_validation/shadow_validate.rs`** -- Shadow validation breaks across resharding boundaries.
+4. **`chain/chain/src/stateless_validation/state_witness.rs`** -- `get_incoming_receipts_for_shard` generates invalid proofs on resharding boundaries.
 
-5. **`chain/chain/src/stateless_validation/state_witness.rs`** -- `get_incoming_receipts_for_shard` generates invalid proofs on resharding boundaries.
+5. **`chain/chain/src/resharding/manager.rs`** -- The resharding manager doesn't set all `ChunkExtra` fields (notably the new `proposed_split` field). From `SplitValidatorProposalsByChild` (nightly), each child keeps only the parent's validator proposals for its own accounts; before, both children kept all of them.
 
-6. **`chain/chain/src/resharding/manager.rs`** -- The resharding manager doesn't set all `ChunkExtra` fields (notably the new `proposed_split` field). From `SplitValidatorProposalsByChild` (nightly), each child keeps only the parent's validator proposals for its own accounts; before, both children kept all of them.
+6. **`runtime/runtime/src/congestion_control.rs`** -- Parent shard's outgoing buffer cleanup after resharding.
 
-7. **`runtime/runtime/src/congestion_control.rs`** -- Parent shard's outgoing buffer cleanup after resharding.
-
-8. **`nightly/pytest-sanity.txt`** -- Integration between resharding and other features (stateless validation, state sync, congestion control) is incomplete.
+7. **`nightly/pytest-sanity.txt`** -- Integration between resharding and other features (stateless validation, state sync, congestion control) is incomplete.
 
 ### Spice-Resharding Integration
 
-9. Multiple `TODO(spice-resharding)` comments in `chain/chain/src/spice/` and `chain/client/src/spice/` indicate that the Spice feature does not yet handle resharding transitions properly.
+8. Multiple `TODO(spice-resharding)` comments in `chain/chain/src/spice/` and `chain/client/src/spice/` indicate that the Spice feature does not yet handle resharding transitions properly.
 
 ---
 

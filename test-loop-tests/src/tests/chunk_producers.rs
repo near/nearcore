@@ -152,12 +152,10 @@ mod cold_storage_tests {
     const EPOCH_LENGTH: u64 = 6;
     const GC_NUM_EPOCHS_TO_KEEP: u64 = 3;
 
+    #[ignore_spice(
+        "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and the cold copy stops there (`TrieChanges for <parent shard> not present in hot store`)."
+    )]
     #[test]
-    // TODO(spice-resharding)
-    // Resharding under spice is not supported yet: the child shards never get a ChunkExtra,
-    // so execution stalls at the boundary and the cold copy stops there ("TrieChanges for
-    // <parent shard> not present in hot store").
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_copied_to_cold_store() {
         init_test_logger();
 
@@ -436,11 +434,10 @@ mod hot_gc_tests {
     /// (gc_chunk_producers_for_block), so it is layout-agnostic; the test also injects a
     /// legacy row keyed by a NEXT-layout shard id (how DBs written before the own-epoch
     /// row writer keyed boundary rows) and asserts the prefix scan drops it too.
+    #[ignore_spice(
+        "TODO(spice-test, spice-resharding): Resharding under spice is not supported yet: the child shards never get a ChunkExtra, so execution stalls at the boundary and GC never reaches the boundary block."
+    )]
     #[test]
-    // TODO(spice-resharding)
-    // Resharding under spice is not supported yet: the child shards never get a ChunkExtra,
-    // so execution stalls at the boundary and GC never reaches the boundary block.
-    #[cfg_attr(feature = "protocol_feature_spice", ignore)]
     fn test_chunk_producers_garbage_collected_at_reshard_boundary() {
         init_test_logger();
 

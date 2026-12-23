@@ -10,7 +10,7 @@ use near_chain::spice::boundary::is_last_pre_spice_block;
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain_configs::TrackedShardsConfig;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::action::{Action, StakeAction};
+use near_primitives::action::Action;
 use near_primitives::shard_layout::ShardUId;
 use near_primitives::test_utils::{create_test_signer, pre_spice_protocol_version};
 use near_primitives::types::{AccountId, Balance, EpochId, ShardId, SpiceChunkId};
@@ -26,8 +26,7 @@ use std::collections::HashSet;
 /// producer that only caught up on its new shard through state sync skips that step; the
 /// joiner in [`test_protocol_upgrade_to_spice_with_validator_set_change_at_activation`]
 /// covers it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_with_shard_rotation() {
     init_test_logger();
 
@@ -97,8 +96,7 @@ fn test_protocol_upgrade_to_spice_with_shard_rotation() {
 
 /// The upgrade with validators that start tracking a shard exactly at activation, and
 /// catch-up too slow to land the last pre-spice block before its boundary bootstrap runs.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_with_validators_tracking_a_shard_from_activation() {
     init_test_logger();
 
@@ -281,8 +279,7 @@ fn test_protocol_upgrade_to_spice_with_validators_tracking_a_shard_from_activati
 /// so it treats the shard as not caught up and skips it. The joiner therefore executes its
 /// first spice chunk from the receipts the pre-spice producers send and the boundary
 /// results certified on chain, not from a boundary step of its own.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_protocol_upgrade_to_spice_with_validator_set_change_at_activation() {
     init_test_logger();
     let epoch_length = 20;
@@ -333,7 +330,7 @@ fn test_protocol_upgrade_to_spice_with_validator_set_change_at_activation() {
         env.rpc_node().tx_from_actions(
             account_id,
             account_id,
-            vec![Action::Stake(Box::new(StakeAction { stake, public_key }))],
+            vec![Action::stake(stake, public_key)],
         )
     };
     let txs = vec![stake_tx(&joiner, leaver_stake), stake_tx(&leaver, Balance::ZERO)];

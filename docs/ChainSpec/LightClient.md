@@ -30,12 +30,21 @@ pub enum ApprovalInner {
 
 pub enum ValidatorStakeView {
     V1(ValidatorStakeViewV1),
+    V2(ValidatorStakeViewV2),
 }
 
 pub struct ValidatorStakeViewV1 {
     pub account_id: AccountId,
     pub public_key: PublicKey,
     pub stake: Balance,
+}
+
+pub struct ValidatorStakeViewV2 {
+    pub account_id: AccountId,
+    pub public_key: PublicKey,
+    pub stake: Balance,
+    // Hash of the validator's ML-DSA-65 public key.
+    pub pq_key_hash: [u8; 32],
 }
 
 pub struct BlockHeaderInnerLiteView {
@@ -112,7 +121,7 @@ The light client updates its head with the information from `LightClientBlockVie
 5. The signatures present in `approvals_after_next` correspond to more than 2/3 of the total stake (see next section).
 6. If `next_bps` is not none, `sha256(borsh(next_bps))` corresponds to the `next_bp_hash` in `inner_lite`.
 
-Rule (6) hashes the borsh encoding of the list in `next_bps`. The hash does not include the `Option` around the list. The list is encoded as a u32 length followed by its entries. Each entry is encoded as the `ValidatorStakeView` enum above: a one-byte version tag (`0` for `V1`), then `account_id`, `public_key` and `stake`. In JSON, the version is the field `validator_stake_struct_version` with the value `"V1"`. Blocks produced before protocol version 49 hash the entries without the version tag.
+Rule (6) hashes the borsh encoding of the list in `next_bps`. The hash does not include the `Option` around the list. The list is encoded as a u32 length followed by its entries. Each entry is encoded as the `ValidatorStakeView` enum above: a one-byte version tag (`0` for `V1`, `1` for `V2`), then `account_id`, `public_key` and `stake`. A `V2` entry continues with `pq_key_hash`, the 32 raw bytes without a length prefix. `V2` is used for a validator that staked with a hybrid key (an Ed25519 key together with the hash of an ML-DSA-65 key), so it can appear only once post-quantum checkpoints are enabled in the protocol. In JSON, the version is the field `validator_stake_struct_version` with the value `"V1"` or `"V2"`, and `pq_key_hash` is a string of the form `ml-dsa-65-hash:<base58 hash>`. Blocks produced before protocol version 49 hash the entries without the version tag.
 
 ```python
 def validate_and_update_head(block_view):

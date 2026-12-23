@@ -40,6 +40,7 @@ use near_store::DBCol;
 use near_store::genesis::initialize_genesis_state;
 use near_store::test_utils::create_test_store;
 use num_rational::Ratio;
+use rand::Rng as _;
 use std::cmp::Ordering;
 use std::mem;
 use std::sync::Arc;
@@ -654,6 +655,19 @@ pub fn get_fake_next_block_chunk_headers(
     chunks
 }
 
+/// Returns the seed for the random number generator of a fuzz test: `FUZZ_SEED` if it is set,
+/// a random seed otherwise. Prints `FUZZ_SEED=<seed>`. Setting it repeats the test's random
+/// draws. Other randomness in the code under test, such as hash map iteration order or unseeded
+/// random choices, can still make a rerun go differently, so a replay is likely but not certain.
+pub fn fuzz_seed() -> u64 {
+    let seed = match std::env::var("FUZZ_SEED") {
+        Ok(seed) => seed.parse().expect("FUZZ_SEED must be a u64"),
+        Err(_) => rand::thread_rng().r#gen(),
+    };
+    println!("FUZZ_SEED={seed}");
+    seed
+}
+
 #[cfg(test)]
 mod test {
     use crate::Chain;
@@ -714,8 +728,7 @@ mod test {
     }
 
     #[test]
-    #[ignore]
-    /// Disabled, see more details in #5836
+    #[ignore = "disabled, see more details in #5836"]
     fn test_build_receipt_hashes() {
         for num_shards in 1..10 {
             test_build_receipt_hashes_with_num_shard(num_shards);

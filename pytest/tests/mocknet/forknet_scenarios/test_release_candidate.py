@@ -19,6 +19,10 @@ class TestReleaseCandidate(TestSetup):
         - Archival nodes.
         - 1 producer per shard
         - 2 validators.
+        - Traffic from the mainnet cloud archive by default, so the start
+          height must be a block the bucket holds. The traffic generator
+          runs the upgrade binary from the start (mirror.py init gives it
+          only that one).
 
     Required arguments:
         - neard_binary_url: The URL of the starting neard binary.
@@ -34,6 +38,7 @@ class TestReleaseCandidate(TestSetup):
         self.has_state_dumper = False
         self.has_archival = True
         self.regions = "us-east1,europe-west4,asia-east1,us-west1"
+        self.traffic_source = 'cloud'
 
         # Upgrade 1/2 nodes in the second epoch. A quarter at a time.
         self.upgrade_interval_minutes = 15  # 15 minutes between each upgrade batch.

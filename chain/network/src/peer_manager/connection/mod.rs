@@ -110,10 +110,6 @@ pub(crate) struct Connection {
 
     /// Who started connection. Inbound (other) or Outbound (us).
     pub peer_type: PeerType,
-    /// Whether this is an inbound Tier3 connection from a peer requesting state from us,
-    /// rather than from a host answering our own state requests. The pool accepts such
-    /// connections within a `Tier3RequesterLimit`.
-    pub tier3_requester: bool,
     /// Whether the peer proved in its handshake that it owns the account key of a validator,
     /// see `NetworkState::is_validator_key`. Set once, when the connection is created.
     pub validator: bool,
@@ -283,7 +279,7 @@ impl Pool {
     }
 
     /// Inserts a connection which completed its handshake. If `tier3_requester_limit` is set, the
-    /// connections with `tier3_requester` set are accepted within that limit.
+    /// inbound connections, which come from peers requesting state, are accepted within that limit.
     pub fn insert_ready(
         &self,
         peer: Arc<Connection>,
@@ -328,14 +324,15 @@ impl Pool {
                     }
                 }
             }
-            if peer.tier3_requester
+            if peer.peer_type == PeerType::Inbound
                 && let Some(limit) = tier3_requester_limit
             {
-                let requesters = pool.ready.values().filter(|conn| conn.tier3_requester).count();
+                let requesters =
+                    pool.ready.values().filter(|conn| conn.peer_type == PeerType::Inbound).count();
                 let non_validator_requesters = pool
                     .ready
                     .values()
-                    .filter(|conn| conn.tier3_requester && !conn.validator)
+                    .filter(|conn| conn.peer_type == PeerType::Inbound && !conn.validator)
                     .count();
                 let max_non_validators = limit.max.saturating_sub(limit.reserved_for_validators);
                 if requesters >= limit.max
@@ -364,12 +361,10 @@ impl Pool {
                         peer_id: conn.peer_info.id.clone(),
                         account_key: conn.owned_account.as_ref().unwrap().account_key.clone(),
                     };
-                    // We duplicate the error logging here, because returning an error
-                    // from insert_ready is expected (pool may regularly reject connections),
-                    // however conflicting connections with the same account key indicate an
-                    // incorrect validator setup, so we log it here as a warn!, rather than just
-                    // info!.
-                    tracing::warn!(target:"network", %id, ?err, "pool register failed");
+                    // Conflicting connections with the same account key indicate an incorrect
+                    // setup of the remote validator, which the operator of this node cannot
+                    // fix, so this is tracked by a metric rather than a warning.
+                    tracing::debug!(target:"network", %id, ?err, "pool register failed");
                     metrics::ALREADY_CONNECTED_ACCOUNT.inc();
                     return Err(err);
                 }
@@ -445,10 +440,10 @@ impl Pool {
             peer.send_message_with_permit(msg, reserved_permit);
             return true;
         }
-        tracing::debug!(target: "network",
+        tracing::trace!(target: "network",
            to = ?peer_id,
            num_connected_peers = pool.ready.len(),
-           ?msg,
+           msg = ?near_fmt::AbbrDebug(&msg),
            "failed sending message: peer not connected"
         );
         false

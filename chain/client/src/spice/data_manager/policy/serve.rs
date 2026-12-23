@@ -1,9 +1,13 @@
+use super::contract_code::ContractCodeServePolicy;
 use super::receipt_proof::ReceiptProofServePolicy;
 use super::witness::WitnessServePolicy;
 use crate::spice::data_manager::{CodedId, SpiceData};
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
-use near_primitives::types::AccountId;
+use near_primitives::block_header::BlockHeader;
+use near_primitives::shard_layout::ShardUId;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
+use near_primitives::types::{AccountId, ShardId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -13,6 +17,7 @@ use std::sync::Arc;
 pub(crate) struct ServePolicies {
     receipt_proofs: ReceiptProofServePolicy,
     witnesses: WitnessServePolicy,
+    contract_code: ContractCodeServePolicy,
 }
 
 impl ServePolicies {
@@ -25,7 +30,8 @@ impl ServePolicies {
                 chain_store.clone(),
                 epoch_manager.clone(),
             ),
-            witnesses: WitnessServePolicy::new(chain_store, epoch_manager),
+            witnesses: WitnessServePolicy::new(chain_store.clone(), epoch_manager.clone()),
+            contract_code: ContractCodeServePolicy::new(chain_store, epoch_manager),
         }
     }
 
@@ -48,5 +54,26 @@ impl ServePolicies {
                 .stored_data(id)
                 .map(|witness| SpiceData::StateWitness(Box::new(witness))),
         }
+    }
+
+    /// Whether `account` is a recipient of the code the chunk of `shard_id` in
+    /// `chunk_block_header` accessed.
+    pub(crate) fn is_code_recipient(
+        &self,
+        chunk_block_header: &BlockHeader,
+        shard_id: ShardId,
+        account: &AccountId,
+    ) -> Result<bool, Error> {
+        self.contract_code.is_recipient(chunk_block_header, shard_id, account)
+    }
+
+    /// The code of `code_hash`, if `chunk`, of shard `shard_uid`, accessed it and this node has it.
+    pub(crate) fn stored_code(
+        &self,
+        chunk: &SpiceChunkId,
+        shard_uid: ShardUId,
+        code_hash: &CodeHash,
+    ) -> Result<Option<Box<[u8]>>, Error> {
+        self.contract_code.stored_code(chunk, shard_uid, code_hash)
     }
 }

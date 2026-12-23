@@ -1192,6 +1192,9 @@ impl<'a> ChainStoreUpdate<'a> {
         // 2. Delete block_hash-indexed data
         self.gc_col(DBCol::Block, block_hash.as_bytes());
         self.gc_col(DBCol::NextBlockHashes, block_hash.as_bytes());
+        if cfg!(feature = "protocol_feature_spice") {
+            self.gc_col(DBCol::all_next_block_hashes(), block_hash.as_bytes());
+        }
         self.gc_col(DBCol::ChallengedBlocks, block_hash.as_bytes());
         self.gc_col(DBCol::BlocksToCatchup, block_hash.as_bytes());
         let storage_key = KeyForStateChanges::for_block(&block_hash);
@@ -1217,6 +1220,9 @@ impl<'a> ChainStoreUpdate<'a> {
         // 3. update columns related to prev block (block refcount and NextBlockHashes)
         self.dec_block_refcount(block.header().prev_hash())?;
         self.gc_col(DBCol::NextBlockHashes, block.header().prev_hash().as_bytes());
+        if cfg!(feature = "protocol_feature_spice") {
+            self.remove_from_all_next_block_hashes(block.header().prev_hash(), &block_hash);
+        }
 
         // 4. Update or delete block_hash_per_height
         self.gc_col_block_per_height(&block_hash, head_height, block.header().epoch_id())?;
@@ -1226,6 +1232,28 @@ impl<'a> ChainStoreUpdate<'a> {
         self.clear_header_data_for_heights(head_height, header_head_height);
 
         Ok(())
+    }
+
+    /// Removes `child_hash` from the children listed for `block_hash` in
+    /// `DBCol::all_next_block_hashes`, and deletes the row once no child is left.
+    fn remove_from_all_next_block_hashes(
+        &mut self,
+        block_hash: &CryptoHash,
+        child_hash: &CryptoHash,
+    ) {
+        let mut next_block_hashes = self.chain_store().get_all_next_block_hashes(block_hash);
+        next_block_hashes.retain(|hash| hash != child_hash);
+        let mut store_update = self.store().store_update();
+        if next_block_hashes.is_empty() {
+            store_update.delete(DBCol::all_next_block_hashes(), block_hash.as_ref());
+        } else {
+            store_update.set_ser(
+                DBCol::all_next_block_hashes(),
+                block_hash.as_ref(),
+                &next_block_hashes,
+            );
+        }
+        self.merge(store_update);
     }
 
     fn clear_chunk_data_at_height(&mut self, height: BlockHeight) -> Result<(), Error> {
@@ -1315,7 +1343,10 @@ impl<'a> ChainStoreUpdate<'a> {
         let Ok(metadata) = self.get_processed_receipt_ids(block_hash, shard_id) else { return };
         for entry in metadata.as_ref() {
             match entry.source() {
-                ReceiptSource::Local | ReceiptSource::Delayed | ReceiptSource::Instant => {
+                ReceiptSource::Local
+                | ReceiptSource::Delayed
+                | ReceiptSource::Instant
+                | ReceiptSource::Incoming => {
                     self.gc_col(DBCol::Receipts, entry.receipt_id().as_bytes());
                 }
                 ReceiptSource::ReceiptToTxGc => {
@@ -1499,8 +1530,7 @@ mod tests {
         key
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn non_split_archival_gc_keeps_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let height = chain.chain_store().chunk_tail();
@@ -1518,8 +1548,7 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn hot_gc_deletes_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let height = chain.chain_store().chunk_tail();
@@ -1534,8 +1563,7 @@ mod tests {
         assert!(!store.exists(DBCol::spice_invalid_chunks(), &key), "hot gc kept evidence");
     }
 
-    #[test]
-    #[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+    #[spice_only_test]
     fn state_sync_tail_update_deletes_invalid_chunk_evidence() {
         let mut chain = get_chain(Clock::real());
         let epoch_manager = chain.epoch_manager.clone();

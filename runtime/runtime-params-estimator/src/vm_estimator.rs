@@ -179,7 +179,13 @@ pub(crate) fn adversarial_load_many_element_segments(
     metric: GasMetric,
     vm_kind: VMKind,
 ) -> GasCost {
-    let code = near_test_contracts::many_element_segments_contract(10_000);
+    let store = RuntimeConfigStore::new();
+    let limits = &store.get_config(PROTOCOL_VERSION).wasm_config.limit_config;
+    // Each segment contains one entry.
+    let segments = 10_000_u64
+        .min(limits.max_element_segments_per_contract.unwrap_or(u64::MAX))
+        .min(limits.max_element_segment_entries_per_contract.unwrap_or(u64::MAX));
+    let code = near_test_contracts::many_element_segments_contract(segments as u32);
     measure_instantiation_overhead(metric, vm_kind, &code)
 }
 
@@ -207,12 +213,13 @@ fn measure_instantiation_overhead(
             .make_gas_counter(&config)
             .prepare_for_contract(&config, "main", fake_external.code_len())
             .expect("contract loading charge failed");
-        vm_kind
+        let outcome = vm_kind
             .runtime(config.clone())
             .unwrap()
             .prepare(&fake_external, Some(&cache), gas_counter, "main")
             .run(&mut fake_external, &context, Arc::clone(&fees))
-            .expect("fatal_error")
+            .expect("fatal_error");
+        assert!(outcome.aborted.is_none(), "contract aborted: {:?}", outcome.aborted);
     };
 
     // Warm: compiles and caches the module; subsequent calls only instantiate + execute.

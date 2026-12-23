@@ -60,6 +60,7 @@ near-vm-runner.workspace = true
 near-runtime.workspace = true
 
 [dev-dependencies]
+near-test-macros.workspace = true
 assert_matches.workspace = true
 near-primitives = { workspace = true, features = ["clock", "solomon", "rand"] }
 criterion.workspace = true
@@ -72,7 +73,6 @@ harness = false
 [features]
 # if enabled, we assert in most situations that are impossible unless some byzantine behavior is observed.
 byzantine_asserts = ["near-chain/byzantine_asserts"]
-shadow_chunk_validation = ["near-chain/shadow_chunk_validation"]
 # Opt-in for tests that need real GCS credentials (read from SERVICE_ACCOUNT env var).
 gcs_credentials = []
 protocol_feature_spice = [

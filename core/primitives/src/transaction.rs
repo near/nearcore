@@ -228,14 +228,6 @@ impl Transaction {
         }
     }
 
-    /// Check if this transaction version uses gas keys (requires `Transaction::V1`).
-    pub fn gas_keys_required(&self) -> bool {
-        match self {
-            Transaction::V0(_) => false,
-            Transaction::V1(_) => true,
-        }
-    }
-
     pub fn nonce_mode(&self) -> NonceMode {
         match self {
             Transaction::V0(_) => NonceMode::Monotonic,
@@ -498,15 +490,6 @@ impl SignedTransaction {
     /// `combined_transactions_size_limit` gates: [`Self::wire_size`].
     pub fn size_for_limits(&self) -> u64 {
         self.wire_size()
-    }
-
-    /// Returns `true` if this transaction carries any post-quantum key
-    /// material - its signer pubkey, its signature, or anywhere inside
-    /// one of its actions (including a nested `Delegate` action).
-    pub fn post_quantum_signatures_required(&self) -> bool {
-        self.transaction.public_key().key_type().is_post_quantum()
-            || self.signature.key_type().is_post_quantum()
-            || self.transaction.actions().iter().any(Action::post_quantum_signatures_required)
     }
 
     /// Performs validity checks that depend on the runtime config, but does not
@@ -1608,10 +1591,7 @@ mod tests {
                     Balance::from_yoctonear(1_000_000),
                 ),
                 Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(123) }),
-                Action::Stake(Box::new(StakeAction {
-                    public_key: public_key.clone(),
-                    stake: Balance::from_yoctonear(1_000_000),
-                })),
+                Action::stake(Balance::from_yoctonear(1_000_000), public_key.clone()),
                 Action::AddKey(Box::new(AddKeyAction {
                     public_key: public_key.clone(),
                     access_key: AccessKey {
@@ -1649,10 +1629,7 @@ mod tests {
                     Balance::from_yoctonear(1_000_000),
                 ),
                 Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(123) }),
-                Action::Stake(Box::new(StakeAction {
-                    public_key: public_key.clone(),
-                    stake: Balance::from_yoctonear(1_000_000),
-                })),
+                Action::stake(Balance::from_yoctonear(1_000_000), public_key.clone()),
                 Action::AddKey(Box::new(AddKeyAction {
                     public_key: public_key.clone(),
                     access_key: AccessKey {
@@ -2166,60 +2143,6 @@ mod tests {
         });
         let hash = transaction.get_hash_and_size().0;
         SignedTransaction::new(signer.sign(hash.as_ref()), transaction)
-    }
-
-    /// `Action::post_quantum_signatures_required` is `false` for actions
-    /// that carry no key material and `false` for ed25519/secp256k1 actions.
-    #[test]
-    fn test_action_pq_required_classical_actions() {
-        let ed = near_crypto::SecretKey::from_seed(KeyType::ED25519, "k").public_key();
-        let cases: Vec<Action> = vec![
-            Action::CreateAccount(CreateAccountAction {}),
-            Action::DeployContract(DeployContractAction { code: vec![1, 2, 3] }),
-            Action::Transfer(TransferAction { deposit: Balance::from_yoctonear(1) }),
-            Action::DeleteAccount(DeleteAccountAction {
-                beneficiary_id: "bob.near".parse().unwrap(),
-            }),
-            Action::AddKey(Box::new(AddKeyAction {
-                public_key: ed.clone(),
-                access_key: AccessKey::full_access(),
-            })),
-            Action::DeleteKey(Box::new(DeleteKeyAction { public_key: ed.clone() })),
-            Action::Stake(Box::new(StakeAction {
-                public_key: ed,
-                stake: Balance::from_yoctonear(1),
-            })),
-        ];
-        for action in cases {
-            assert!(
-                !action.post_quantum_signatures_required(),
-                "classical action wrongly flagged as PQ: {action:?}"
-            );
-        }
-    }
-
-    /// `Action::post_quantum_signatures_required` is `true` for every
-    /// pubkey-carrying action variant when the pubkey is ML-DSA-65.
-    #[test]
-    fn test_action_pq_required_ml_dsa_actions() {
-        let pq = near_crypto::SecretKey::from_seed(KeyType::MLDSA65, "k").public_key();
-        let cases: Vec<Action> = vec![
-            Action::AddKey(Box::new(AddKeyAction {
-                public_key: pq.clone(),
-                access_key: AccessKey::full_access(),
-            })),
-            Action::DeleteKey(Box::new(DeleteKeyAction { public_key: pq.clone() })),
-            Action::Stake(Box::new(StakeAction {
-                public_key: pq,
-                stake: Balance::from_yoctonear(1),
-            })),
-        ];
-        for action in cases {
-            assert!(
-                action.post_quantum_signatures_required(),
-                "ML-DSA-65 action missed the PQ check: {action:?}"
-            );
-        }
     }
 
     /// A transaction signed with an ML-DSA-65 key is accepted by

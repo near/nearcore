@@ -102,13 +102,7 @@ impl StateSyncDownloader {
                                 %shard_id,
                                 consecutive_failures,
                                 %err,
-                                "state sync header retrieval is failing repeatedly. \
-                                This may indicate a Tier3 connectivity issue - peers cannot \
-                                connect back to deliver state data. Check: \
-                                (1) the node's listening port is open for inbound TCP, \
-                                (2) if behind NAT, set network.experimental.tier3_public_addr \
-                                in config.json. Run: curl http://localhost:3030/metrics | grep \
-                                near_tier3_public_addr to verify the advertised address",
+                                "state sync header retrieval is failing repeatedly",
                             );
                         }
                         handle.set_status(&format!(

@@ -29,8 +29,7 @@ use crate::routing::route_back_cache::{ExpectedResponse, RouteBackCache};
 use crate::shards_manager::ShardsManagerRequestFromNetwork;
 use crate::snapshot_hosts::{SnapshotHostInfoError, SnapshotHostsCache};
 use crate::spice::data_distribution::{
-    SpiceChunkContractAccessesMessage, SpiceContractCodeRequestMessage,
-    SpiceContractCodeResponseMessage, SpiceDataDistributorSenderForNetwork,
+    SpiceChunkContractAccessesMessage, SpiceDataDistributorSenderForNetwork,
     SpiceDataRequestMessage, SpiceIncomingPartialData,
 };
 use crate::state_witness::{
@@ -48,7 +47,6 @@ use crate::types::{
     Tier3RequestBody,
 };
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use forwarded_txs::ForwardedTxCounters;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::{CanSend, CanSendAsync, Sender};
@@ -84,11 +82,6 @@ pub const PRUNE_EDGES_AFTER: time::Duration = time::Duration::minutes(30);
 
 /// How long to wait between reconnection attempts to the same peer
 pub(crate) const RECONNECT_ATTEMPT_INTERVAL: time::Duration = time::Duration::seconds(10);
-
-/// How long a pending Tier3 request remains valid. After sending a state sync request over
-/// Tier2, we expect the peer to open an inbound Tier3 connection within this window. Entries
-/// older than this are cleaned up periodically.
-pub(crate) const PENDING_TIER3_REQUEST_TIMEOUT: time::Duration = time::Duration::seconds(60);
 
 /// Number of permits in the incoming semaphore - set to 1GB, meaning that neard will handle at most
 /// 1GB of incoming messages at the same time.
@@ -153,9 +146,10 @@ pub(crate) struct NetworkState {
 
     /// AccountsData for TIER1 accounts.
     pub accounts_data: Arc<AccountDataCache>,
-    /// The public address of this node, to which hosts connect to deliver state sync
-    /// responses. Either `tier3_public_addr` from the config, or the result of the vote
-    /// over the IPs reported by TIER2 peers, see `refresh_my_public_addr`.
+    /// The public address of this node, which it advertises as a snapshot host so that
+    /// peers can connect to it to request state. Either `tier3_public_addr` from the config,
+    /// or the result of the vote over the IPs reported by TIER2 peers, see
+    /// `refresh_my_public_addr`.
     pub my_public_addr: Arc<RwLock<Option<SocketAddr>>>,
     /// Peer store that provides read/write access to peers.
     pub peer_store: peer_store::PeerStore,
@@ -182,11 +176,6 @@ pub(crate) struct NetworkState {
     /// Shared counters across all PeerActors, which count the `RoutedMessageBody::ForwardTx`
     /// messages since last block.
     pub(crate) forwarded_txs: ForwardedTxCounters,
-
-    /// Peers from which we expect an inbound Tier3 connection, because we sent them a state
-    /// sync request over Tier2. Maps peer_id to the time the request was sent. Entries are
-    /// cleaned up after PENDING_TIER3_REQUEST_TIMEOUT.
-    pub pending_tier3_requests: DashMap<PeerId, time::Instant>,
 
     /// State requests to snapshot hosts which are waiting for a Tier3 connection to the host to
     /// be opened, by host. They are sent once the connection is ready, or dropped if it fails.
@@ -351,7 +340,6 @@ impl NetworkState {
                 NonZeroUsize::new(RECENT_ROUTED_MESSAGES_CACHE_SIZE).unwrap(),
             )),
             forwarded_txs: ForwardedTxCounters::default(),
-            pending_tier3_requests: DashMap::new(),
             queued_tier3_requests: Mutex::new(HashMap::new()),
             outgoing_queue_limiter: OutgoingQueueLimiter::new(
                 config.outgoing_queue_limiter_capacity_bytes,
@@ -637,7 +625,7 @@ impl NetworkState {
             let succeeded = result.is_ok();
 
             if let Err(ref err) = result {
-                tracing::info!(target:"network", %err, %peer_info, "failed to connect");
+                tracing::debug!(target:"network", %err, %peer_info, "failed to connect");
             }
 
             // The peer may not be in the peer store; we try to record the connection attempt but
@@ -747,7 +735,7 @@ impl NetworkState {
         // Check if the message is for myself and don't try to send it in that case.
         if let PeerIdOrHash::PeerId(target) = msg.target() {
             if target == &my_peer_id {
-                tracing::debug!(target: "network", account_id = ?self.config.validator.account_id(), ?my_peer_id, ?msg, "drop signed message to myself");
+                tracing::trace!(target: "network", account_id = ?self.config.validator.account_id(), ?my_peer_id, msg = ?near_fmt::AbbrDebug(&msg), "drop signed message to myself");
                 metrics::CONNECTED_TO_MYSELF.inc();
                 return false;
             }
@@ -775,7 +763,7 @@ impl NetworkState {
                 Ok(peer_id) => {
                     // Remember if we expect a response for this message.
                     if *msg.author() == my_peer_id && msg.expect_response() {
-                        tracing::trace!(target: "network", ?msg, "initiate route back");
+                        tracing::trace!(target: "network", msg = ?near_fmt::AbbrDebug(&msg), "initiate route back");
                         let expected_response = self.expected_response_for_own_request(&msg);
                         self.tier2_route_back.lock().insert(
                             clock,
@@ -798,7 +786,7 @@ impl NetworkState {
                           to = ?msg.target(),
                           reason = ?find_route_error,
                           known_peers = ?self.graph.routing_table.reachable_peers(),
-                          msg = ?msg.body(),
+                          msg = ?near_fmt::AbbrDebug(msg.body()),
                         "dropping signed message"
                     );
                     return false;
@@ -846,7 +834,6 @@ impl NetworkState {
                 let hash = msg.hash();
                 this.receive_routed_message(
                     &clock,
-                    msg.author().clone(),
                     my_peer_id,
                     hash,
                     msg.body_owned(),
@@ -898,7 +885,7 @@ impl NetworkState {
             tracing::debug!(target: "network",
                    account_id = ?self.config.validator.account_id(),
                    to = ?account_id,
-                   ?msg,
+                   msg = ?near_fmt::AbbrDebug(&msg),
                    err = "unknown account",
             );
             return false;
@@ -916,7 +903,6 @@ impl NetworkState {
     pub async fn receive_routed_message(
         self: &Arc<Self>,
         clock: &time::Clock,
-        msg_author: PeerId,
         prev_hop: PeerId,
         msg_hash: CryptoHash,
         body: TieredMessageBody,
@@ -1010,16 +996,6 @@ impl NetworkState {
                         .send(SpiceChunkContractAccessesMessage(accesses, recv_permit));
                     None
                 }
-                T1MessageBody::SpiceContractCodeRequest(request) => {
-                    self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeRequestMessage(request, recv_permit));
-                    None
-                }
-                T1MessageBody::SpiceContractCodeResponse(response) => {
-                    self.spice_data_distributor_adapter
-                        .send(SpiceContractCodeResponseMessage(response, recv_permit));
-                    None
-                }
             },
             TieredMessageBody::T2(body) => match *body {
                 T2MessageBody::TxStatusRequest(account_id, tx_hash) => self
@@ -1071,59 +1047,13 @@ impl NetworkState {
                         .send(ChunkStateWitnessAckMessage(ack, recv_permit));
                     None
                 }
-                T2MessageBody::StateHeaderRequest(request) => {
-                    self.peer_manager_adapter.send(Tier3Request {
-                        peer_info: PeerInfo {
-                            id: msg_author,
-                            addr: Some(request.addr),
-                            account_id: None,
-                        },
-                        is_direct: false,
-                        body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
-                            shard_id: request.shard_id,
-                            sync_hash: request.sync_hash,
-                        }),
-                        recv_permit,
-                    });
-                    None
-                }
-                T2MessageBody::StatePartRequest(request) => {
-                    self.peer_manager_adapter.send(Tier3Request {
-                        peer_info: PeerInfo {
-                            id: msg_author,
-                            addr: Some(request.addr),
-                            account_id: None,
-                        },
-                        is_direct: false,
-                        body: Tier3RequestBody::StatePart(StatePartRequestBody {
-                            shard_id: request.shard_id,
-                            sync_hash: request.sync_hash,
-                            part_idx: request.part_idx,
-                        }),
-                        recv_permit,
-                    });
-                    None
-                }
                 T2MessageBody::PartialEncodedContractDeploys(deploys) => {
                     self.partial_witness_adapter
                         .send(PartialEncodedContractDeploysMessage(deploys, recv_permit));
                     None
                 }
-                T2MessageBody::StateRequestAck(ack) => {
-                    self.client
-                        .send_async(
-                            StateRequestUpdateMessage {
-                                peer_id: msg_author,
-                                update: StateRequestUpdate::Ack(ack),
-                            }
-                            .span_wrap(),
-                        )
-                        .await
-                        .ok();
-                    None
-                }
                 body => {
-                    tracing::error!(target: "network", ?body, "peer received unexpected message type");
+                    tracing::debug!(target: "network", ?body, "peer received unexpected message type");
                     None
                 }
             },
@@ -1154,7 +1084,7 @@ impl NetworkState {
                 metrics::ROUTED_MESSAGE_DROPPED.with_label_values(&[msg.body_variant()]).inc();
                 // A peer supplies the body, and a `TxStatusResponse` carries a whole
                 // `FinalExecutionOutcomeView`, so log the sender and the variant, not the body.
-                tracing::debug!(
+                tracing::trace!(
                     target: "network",
                     from = ?from,
                     author = ?msg.author(),
@@ -1186,7 +1116,7 @@ impl NetworkState {
             } else {
                 #[cfg(test)]
                 self.config.event_sink.send(Event::RoutedMessageDropped);
-                tracing::debug!(target: "network", ?msg, from = ?from, "message dropped because ttl reached 0");
+                tracing::trace!(target: "network", msg = ?near_fmt::AbbrDebug(&msg), from = ?from, "message dropped because ttl reached 0");
                 metrics::ROUTED_MESSAGE_DROPPED.with_label_values(&[msg.body_variant()]).inc();
                 RoutedAction::Dropped
             }
@@ -1216,7 +1146,6 @@ impl NetworkState {
                 let msg_hash = msg.hash();
                 self.receive_routed_message(
                     clock,
-                    msg.author().clone(),
                     peer_id.clone(),
                     msg_hash,
                     msg.body_owned(),
@@ -1275,8 +1204,7 @@ impl NetworkState {
             PeerMessage::Challenge(_) => None,
             PeerMessage::StateRequestHeader(shard_id, sync_hash) => {
                 self.peer_manager_adapter.send(Tier3Request {
-                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
-                    is_direct: true,
+                    peer_id,
                     body: Tier3RequestBody::StateHeader(StateHeaderRequestBody {
                         shard_id,
                         sync_hash,
@@ -1287,8 +1215,7 @@ impl NetworkState {
             }
             PeerMessage::StateRequestPart(shard_id, sync_hash, part_idx) => {
                 self.peer_manager_adapter.send(Tier3Request {
-                    peer_info: PeerInfo { id: peer_id, addr: None, account_id: None },
-                    is_direct: true,
+                    peer_id,
                     body: Tier3RequestBody::StatePart(StatePartRequestBody {
                         shard_id,
                         sync_hash,
@@ -1335,7 +1262,7 @@ impl NetworkState {
                 } else {
                     metrics::MessageDropped::OutgoingQueueLimitExceeded
                         .inc_msg_type("EpochSyncResponse");
-                    tracing::warn!(
+                    tracing::debug!(
                         target: "network",
                         %peer_id,
                         "outgoing queue saturated; dropping epoch sync request",
@@ -1363,7 +1290,7 @@ impl NetworkState {
                 None
             }
             msg => {
-                tracing::error!(target: "network", ?msg, "peer received unexpected type");
+                tracing::debug!(target: "network", ?msg, "peer received unexpected type");
                 None
             }
         })

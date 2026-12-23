@@ -5,16 +5,14 @@ use super::{
 use crate::utils::resharding::fork_before_resharding_block;
 use std::collections::HashMap;
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3() {
     test_resharding_v3_base(TestReshardingParametersBuilder::default().build());
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_two_independent_splits() {
     let second_resharding_boundary_account = "account2".parse().unwrap();
     test_resharding_v3_base(
@@ -27,9 +25,8 @@ fn slow_test_resharding_v3_two_independent_splits() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_before() {
     let chunk_ranges_to_drop = HashMap::from([(1, -2..0)]);
     test_resharding_v3_base(
@@ -40,9 +37,8 @@ fn slow_test_resharding_v3_drop_chunks_before() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_after() {
     let chunk_ranges_to_drop = HashMap::from([(2, 0..2)]);
     test_resharding_v3_base(
@@ -52,9 +48,8 @@ fn slow_test_resharding_v3_drop_chunks_after() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     let chunk_ranges_to_drop = HashMap::from([(0, -2..2)]);
     test_resharding_v3_base(
@@ -65,9 +60,8 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_all() {
     let chunk_ranges_to_drop = HashMap::from([(0, -1..2), (1, -3..0), (2, 0..3), (3, 0..1)]);
     test_resharding_v3_base(
@@ -78,9 +72,8 @@ fn slow_test_resharding_v3_drop_chunks_all() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
     test_resharding_v3_base(
         TestReshardingParametersBuilder::default()
@@ -94,12 +87,11 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) processed in the order B -> B'.
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     test_resharding_v3_base(
         TestReshardingParametersBuilder::default()
@@ -113,13 +105,12 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) and a third block C(height=19)
 // processed in the order B -> B' -> C.
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
     test_resharding_v3_base(
         TestReshardingParametersBuilder::default()

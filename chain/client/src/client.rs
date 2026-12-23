@@ -40,7 +40,7 @@ use near_chain::types::{ChainConfig, LatestKnown, RuntimeAdapter};
 use near_chain::{
     ApplyChunksSpawner, BlockProcessingArtifact, BlockStatus, Chain, ChainGenesis,
     ChainStoreAccess, ChunksReadiness, Doomslug, DoomslugThresholdMode, MemtrieLoadingSpawner,
-    Provenance,
+    Provenance, get_chunk_if_valid,
 };
 use near_chain_configs::{
     BLOCK_HORIZON, ClientConfig, MutableValidatorSigner, UpdatableClientConfig,
@@ -80,12 +80,12 @@ use near_primitives::utils::MaybeValidated;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::ProtocolFeature;
 use near_primitives::views::{CatchupStatusView, DroppedReason};
+use near_store::adapter::StoreAdapter;
 use parking_lot::Mutex;
-use reed_solomon_erasure::galois_8::ReedSolomon;
 use std::cmp::max;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tracing::instrument;
 
 const NUM_REBROADCAST_BLOCKS: usize = 30;
@@ -182,8 +182,6 @@ pub struct Client {
     last_optimistic_block_produced: Option<OptimisticBlock>,
     /// Cached precomputed set of the chunk producers for current and next epochs.
     chunk_producer_accounts_cache: Option<(EpochId, Arc<Vec<AccountId>>)>,
-    /// Reed-Solomon encoder for shadow chunk validation.
-    shadow_validation_reed_solomon: OnceLock<Arc<ReedSolomon>>,
     /// The last epoch for which the validator key was checked. Used to ensure
     /// the check runs once per epoch on the first non-syncing head block, even
     /// if the epoch boundary was crossed during sync.
@@ -268,15 +266,6 @@ impl Client {
                 validator_id, local_key, on_chain_key,
             );
         }
-    }
-
-    /// Returns the Reed-Solomon encoder for shadow validation, initializing it lazily if needed.
-    pub(crate) fn shadow_validation_reed_solomon_encoder(&self) -> &Arc<ReedSolomon> {
-        self.shadow_validation_reed_solomon.get_or_init(|| {
-            let data_parts = self.epoch_manager.num_data_parts();
-            let parity_parts = self.epoch_manager.num_total_parts() - data_parts;
-            Arc::new(ReedSolomon::new(data_parts, parity_parts).unwrap())
-        })
     }
 }
 
@@ -515,7 +504,6 @@ impl Client {
             upgrade_schedule,
             last_optimistic_block_produced: None,
             chunk_producer_accounts_cache: None,
-            shadow_validation_reed_solomon: OnceLock::new(),
             last_validator_key_check_epoch: None,
             block_notification_watch_sender,
             verified_peer_heights: VerifiedPeerHeights::default(),
@@ -555,8 +543,13 @@ impl Client {
                 .shard_tracker
                 .cares_about_shard_this_or_next_epoch(block.header().prev_hash(), shard_id)
             {
-                // By now the chunk must be in store, otherwise the block would have been orphaned
-                let chunk = self.chain.get_chunk(&chunk_header.chunk_hash())?;
+                // An invalid chunk (SPICE) has no stored body and no transactions. Any other
+                // chunk is in store, or the block would have been orphaned.
+                let Some(chunk) =
+                    get_chunk_if_valid(&self.chain.chain_store().chunk_store(), chunk_header)?
+                else {
+                    continue;
+                };
                 let transactions = chunk.to_transactions();
                 for tx in transactions {
                     let hash = *tx.id_hash();
@@ -588,8 +581,13 @@ impl Client {
                 .shard_tracker
                 .cares_about_shard_this_or_next_epoch(block.header().prev_hash(), shard_id)
             {
-                // By now the chunk must be in store, otherwise the block would have been orphaned
-                let chunk = self.chain.get_chunk(&chunk_header.chunk_hash())?;
+                // An invalid chunk (SPICE) has no stored body and no transactions. Any other
+                // chunk is in store, or the block would have been orphaned.
+                let Some(chunk) =
+                    get_chunk_if_valid(&self.chain.chain_store().chunk_store(), chunk_header)?
+                else {
+                    continue;
+                };
 
                 let validated_txs = chunk
                     .to_transactions()
@@ -671,7 +669,11 @@ impl Client {
             {
                 continue;
             }
-            let chunk = self.chain.get_chunk(&chunk_header.chunk_hash())?;
+            let Some(chunk) =
+                get_chunk_if_valid(&self.chain.chain_store().chunk_store(), chunk_header)?
+            else {
+                continue;
+            };
             let transactions = chunk.to_transactions();
             let mut ptq = self.chunk_producer.pending_transaction_queue.lock();
             ptq.get_or_create(shard_uid).add_chunk_transactions(
@@ -725,7 +727,11 @@ impl Client {
                 {
                     continue;
                 }
-                let chunk = chain.get_chunk(&chunk_header.chunk_hash())?;
+                let Some(chunk) =
+                    get_chunk_if_valid(&chain.chain_store().chunk_store(), chunk_header)?
+                else {
+                    continue;
+                };
                 let transactions = chunk.to_transactions();
                 pending_transaction_queue.lock().get_or_create(shard_uid).add_chunk_transactions(
                     *block_hash,
@@ -1951,20 +1957,6 @@ impl Client {
                 self.produce_chunks(&block, &signer);
             } else {
                 tracing::trace!(target: "client", can_produce_with_provenance, can_produce_with_sync_status, skip_produce_chunk, "not producing a chunk");
-            }
-        }
-
-        // Run shadow chunk validation on the new block, unless it's coming from sync.
-        // Syncing has to be fast to catch up with the rest of the chain,
-        // applying the chunks would make the sync unworkably slow.
-        if provenance != Provenance::SYNC {
-            if let Err(err) = self.shadow_validate_block_chunks(&block) {
-                tracing::error!(
-                    target: "client",
-                    ?err,
-                    block_hash = ?block.hash(),
-                    "block chunks shadow validation failed"
-                );
             }
         }
 

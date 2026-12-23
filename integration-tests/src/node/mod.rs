@@ -23,17 +23,11 @@ use nearcore::config::{
     Config, FAST_MAX_BLOCK_PRODUCTION_DELAY, FAST_MIN_BLOCK_PRODUCTION_DELAY,
     create_localnet_configs_from_seeds,
 };
-use parking_lot::RwLock;
 use std::sync::Arc;
-use testlib::runtime_utils::{alice_account, bob_account};
 
 mod process_node;
 mod runtime_node;
 mod thread_node;
-
-pub fn configure_chain_spec() -> Genesis {
-    Genesis::test(vec![alice_account(), bob_account()], 2)
-}
 
 /// Config that can be used to start a node or connect to an existing node.
 #[allow(clippy::large_enum_variant)]
@@ -102,16 +96,6 @@ pub trait Node: Send + Sync {
 }
 
 impl dyn Node {
-    pub fn new_sharable(config: NodeConfig) -> Arc<RwLock<dyn Node>> {
-        match config {
-            NodeConfig::Runtime { account_id } => {
-                Arc::new(RwLock::new(RuntimeNode::new(&account_id)))
-            }
-            NodeConfig::Thread(config) => Arc::new(RwLock::new(ThreadNode::new(config))),
-            NodeConfig::Process(config) => Arc::new(RwLock::new(ProcessNode::new(config))),
-        }
-    }
-
     pub fn new(config: NodeConfig) -> Box<dyn Node> {
         match config {
             NodeConfig::Runtime { account_id } => Box::new(RuntimeNode::new(&account_id)),

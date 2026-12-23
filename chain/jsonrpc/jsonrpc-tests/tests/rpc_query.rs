@@ -320,7 +320,7 @@ async fn test_query_access_key() {
             block_reference: BlockReference::latest(),
             request: QueryRequest::ViewAccessKey {
                 account_id: account.clone(),
-                public_key: signer.public_key(),
+                public_key: signer.public_key().into(),
             },
         })
         .await
@@ -1172,7 +1172,7 @@ async fn test_experimental_view_access_key() {
         .EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
             block_reference: BlockReference::latest(),
             account_id: account,
-            public_key: signer.public_key(),
+            public_key: signer.public_key().into(),
         })
         .await
         .unwrap();
@@ -1195,7 +1195,7 @@ async fn test_experimental_view_access_key_unknown_key() {
         .EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
             block_reference: BlockReference::latest(),
             account_id: account,
-            public_key: missing_key_signer.public_key(),
+            public_key: missing_key_signer.public_key().into(),
         })
         .await;
 
@@ -1223,7 +1223,7 @@ async fn test_experimental_view_access_key_missing_account() {
         .EXPERIMENTAL_view_access_key(RpcViewAccessKeyRequest {
             block_reference: BlockReference::latest(),
             account_id: missing_account.clone(),
-            public_key: signer.public_key(),
+            public_key: signer.public_key().into(),
         })
         .await;
 
@@ -1243,7 +1243,7 @@ async fn test_experimental_view_gas_key_nonces_missing_account() {
         .EXPERIMENTAL_view_gas_key_nonces(RpcViewGasKeyNoncesRequest {
             block_reference: BlockReference::latest(),
             account_id: missing_account.clone(),
-            public_key: signer.public_key(),
+            public_key: signer.public_key().into(),
         })
         .await;
 
@@ -1266,7 +1266,7 @@ async fn test_query_access_key_missing_account() {
             block_reference: BlockReference::latest(),
             request: QueryRequest::ViewAccessKey {
                 account_id: missing_account.clone(),
-                public_key: signer.public_key(),
+                public_key: signer.public_key().into(),
             },
         })
         .await;
@@ -1288,7 +1288,7 @@ async fn test_query_gas_key_nonces_missing_account() {
             block_reference: BlockReference::latest(),
             request: QueryRequest::ViewGasKeyNonces {
                 account_id: missing_account.clone(),
-                public_key: signer.public_key(),
+                public_key: signer.public_key().into(),
             },
         })
         .await;

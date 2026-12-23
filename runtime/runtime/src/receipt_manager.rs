@@ -1,8 +1,8 @@
 use near_crypto::PublicKey;
 use near_primitives::action::{
     Action, AddKeyAction, CreateAccountAction, DeleteAccountAction, DeleteKeyAction,
-    DeployContractAction, DeployGlobalContractAction, DeterministicStateInitAction, StakeAction,
-    TransferAction, TransferToGasKeyAction, UniversalStateInitAction, UseGlobalContractAction,
+    DeployContractAction, DeployGlobalContractAction, DeterministicStateInitAction, TransferAction,
+    TransferToGasKeyAction, UniversalStateInitAction, UseGlobalContractAction,
 };
 use near_primitives::deterministic_account_id::{
     DeterministicAccountStateInit, DeterministicAccountStateInitV1,
@@ -548,10 +548,7 @@ impl ReceiptManager {
         stake: Balance,
         public_key: PublicKey,
     ) {
-        self.append_action(
-            receipt_index,
-            Action::Stake(Box::new(StakeAction { stake, public_key })),
-        );
+        self.append_action(receipt_index, Action::stake(stake, public_key));
     }
 
     /// Attach the [`AddKeyAction`] action to an existing receipt.

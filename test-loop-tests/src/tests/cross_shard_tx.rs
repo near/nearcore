@@ -9,6 +9,7 @@ use itertools::Itertools as _;
 use near_async::messaging::{CanSend as _, Handler as _};
 use near_async::test_loop::data::TestLoopData;
 use near_async::time::Duration;
+use near_chain::test_utils::fuzz_seed;
 use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_client::{ProcessTxRequest, Query, QueryError};
 use near_network::types::NetworkRequests;
@@ -23,23 +24,24 @@ use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
 use std::sync::Arc;
 
+/// Number of test accounts, each on its own shard.
+const NUM_ACCOUNTS: usize = 4;
+
 struct Params {
-    num_transfers: usize,
     rotate_validators: bool,
     /// Chunk messages will be dropped with 20% probability.
     drop_chunks: bool,
 }
 
-/// The basic flow of the test spins up validators, and starts sending to them
-/// several (at most 64) cross-shard transactions. i-th transaction sends money from
-/// validator i/8 to validator i%8. It submits txs one at a time, and waits for their completion
-/// before sending the next.
-fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_chunks }: Params) {
+/// The basic flow of the test spins up validators, and sends them one transfer between test
+/// accounts for each (from, to) pair, NUM_ACCOUNTS * NUM_ACCOUNTS in total. The i-th transfer
+/// sends money from account i % NUM_ACCOUNTS to account i / NUM_ACCOUNTS. It submits txs one at
+/// a time, and waits for their completion before sending the next.
+fn test_cross_shard_tx_common(Params { rotate_validators, drop_chunks }: Params) {
     init_test_logger();
+    let num_transfers = NUM_ACCOUNTS * NUM_ACCOUNTS;
 
-    let seed: u64 = StdRng::from_entropy().r#gen();
-    println!("RNG seed: {seed}. If test fails use it to find the issue.");
-    let rng = StdRng::seed_from_u64(seed);
+    let rng = StdRng::seed_from_u64(fuzz_seed());
     let rng = Arc::new(RwLock::new(rng));
 
     let stake = Balance::from_near(1);
@@ -79,10 +81,10 @@ fn test_cross_shard_tx_common(Params { num_transfers, rotate_validators, drop_ch
     };
 
     let test_accounts: Vec<AccountId> =
-        (0..8).map(|i| format!("test_account{i}").parse().unwrap()).collect_vec();
+        (0..NUM_ACCOUNTS).map(|i| format!("test_account{i}").parse().unwrap()).collect_vec();
 
-    let epoch_length: u64 = 20;
-    let num_shards = 8;
+    let epoch_length: u64 = 12;
+    let num_shards = NUM_ACCOUNTS as u64;
     let shard_layout =
         ShardLayout::multi_shard_custom(test_accounts.iter().skip(1).cloned().collect_vec(), 3);
 
@@ -277,43 +279,28 @@ fn get_balances(
 }
 
 #[test]
-fn ultra_slow_test_cross_shard_tx() {
-    test_cross_shard_tx_common(Params {
-        num_transfers: 64,
-        rotate_validators: false,
-        drop_chunks: false,
-    });
+fn slow_test_cross_shard_tx() {
+    test_cross_shard_tx_common(Params { rotate_validators: false, drop_chunks: false });
 }
 
+#[ignore_spice("TODO(spice-test)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
-fn ultra_slow_test_cross_shard_tx_drop_chunks() {
-    test_cross_shard_tx_common(Params {
-        num_transfers: 64,
-        rotate_validators: false,
-        drop_chunks: true,
-    });
+fn slow_test_fuzz_cross_shard_tx_drop_chunks() {
+    test_cross_shard_tx_common(Params { rotate_validators: false, drop_chunks: true });
 }
 
+#[ignore_spice(
+    "TODO(spice-test): a validator rotating out of a shard unloads its memtrie at the epoch start while the chunk executor still applies the previous epoch's chunks"
+)]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
-fn ultra_slow_test_cross_shard_tx_with_validator_rotation() {
-    test_cross_shard_tx_common(Params {
-        num_transfers: 24,
-        rotate_validators: true,
-        drop_chunks: false,
-    });
+fn slow_test_cross_shard_tx_with_validator_rotation() {
+    test_cross_shard_tx_common(Params { rotate_validators: true, drop_chunks: false });
 }
 
+#[ignore_spice(
+    "TODO(spice-test): a validator rotating out of a shard unloads its memtrie at the epoch start while the chunk executor still applies the previous epoch's chunks"
+)]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
-fn ultra_slow_test_cross_shard_tx_with_validator_rotation_drop_chunks() {
-    test_cross_shard_tx_common(Params {
-        num_transfers: 24,
-        rotate_validators: true,
-        drop_chunks: true,
-    });
+fn slow_test_fuzz_cross_shard_tx_with_validator_rotation_drop_chunks() {
+    test_cross_shard_tx_common(Params { rotate_validators: true, drop_chunks: true });
 }

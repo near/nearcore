@@ -20,6 +20,9 @@ wasm-smith = { workspace = true, features = ["wasmparser"] }
 rand = { workspace = true, features = ["small_rng"] }
 arbitrary.workspace = true
 
+[dev-dependencies]
+wasmparser-236.workspace = true
+
 [features]
 nightly = []
 test_features = []

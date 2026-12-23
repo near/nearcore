@@ -214,23 +214,15 @@ requesters can take only the rest
 (`network.inbound_tier3_connections_reserved_for_validators` changes the
 number).
 
-Requests to hosts whose advertisement carries no address, such as hosts on
-older releases, are routed over Tier 2 along with the requester's own public
-address. A node routes its requests to all hosts this way if
-`network.experimental.direct_state_requests_disabled` is set. The hosts return
-acknowledgements over Tier 2, then connect back to the requester over Tier 3 to
-send the state headers and parts. State response payloads are accepted only on
-Tier 3 connections.
-
 A host admits up to `state_requests_per_throttle_period` (30 by default) times
 `state_request_server_threads` (4 by default) state requests per
 `state_request_throttle_period` (30 seconds by default). All the threads share
 one window. The host acknowledges the requests over the limit as busy and
 doesn't serve them.
 
-A node puts its own public address into the state requests it routes, so that
-hosts can connect back to it, and into its snapshot advertisements, described
-below. It is `network.experimental.tier3_public_addr` if configured. Otherwise
+A node puts its own public address into its snapshot advertisements, described
+below, so that requesters can connect to it. It is
+`network.experimental.tier3_public_addr` if configured. Otherwise
 the node learns it from its Tier 2 peers, each of which reports the IP at which
 it sees the node. Reports of non-public IPs are ignored, and so are reports of
 IPs in the other address family than the listen address, unless the node listens
@@ -248,9 +240,12 @@ once, so its address stays fixed until its next snapshot. A host that does not
 know its address yet when it creates a snapshot does not advertise that
 snapshot. Version 2 advertisements keep a legacy signature over the snapshot
 fields alone, which is the only one older nodes verify. Older nodes relay them
-as version 1, without the address, and a version 2 copy replaces a version 1
-copy of the same snapshot. Until every node accepts advertisements without the
-legacy signature, nodes drop them instead of relaying.
+as version 1, without the address. A node needs the address to request state
+from a host, so it keeps and relays version 2 advertisements and drops version
+1 advertisements when it receives them. Nodes on the previous release drop
+advertisements without the legacy signature, so hosts still add it. A node
+verifies it when it is present, and keeps and relays advertisements with or
+without it.
 
 State sync creates a gap in the chain data on this node — blocks between the
 epoch sync boundary and the sync point are not processed. This is fine for

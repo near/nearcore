@@ -152,7 +152,7 @@ impl NetworkState {
             return;
         }
 
-        tracing::trace!(target: "network", route_back = ?msg.clone(), "received peer message that requires response");
+        tracing::trace!(target: "network", route_back = ?near_fmt::AbbrDebug(msg), "received peer message that requires response");
 
         // Forwarding another peer's request, so there is no request of ours for the reply to
         // answer and nothing to bind it to.
