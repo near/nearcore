@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use axum::Router;
-use axum::extract::{Json, State};
+use axum::extract::{DefaultBodyLimit, Json, State};
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method};
 use axum::routing::post;
@@ -1120,6 +1120,9 @@ pub fn start_rosetta_rpc(
         .with_state(app_state)
         .layer(get_cors(&cors_allowed_origins))
         .layer(RequestBodyLimitLayer::new(limits.input_payload_max_size))
+        // Without this, axum limits the bodies read by extractors such as `Json` to 2 MiB, which
+        // overrides a larger `input_payload_max_size`.
+        .layer(DefaultBodyLimit::disable())
         .layer(TraceLayer::new_for_http());
 
     future_spawner.spawn("rosetta-rpc", async move {

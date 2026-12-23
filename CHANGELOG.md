@@ -25,6 +25,7 @@
 * Nodes now enforce [`network.decode_memory_limits`](docs/advanced_configuration/networking.md#decode-memory-limits) on borsh message bodies. They drop a message that takes up more memory than its limit and keep the connection open. ([#16925](https://github.com/near/nearcore/pull/16925))
 * The new histogram `near_peer_message_decode_charged_bytes` shows how much memory decoded borsh messages take up, by message size class. `near_dropped_message_by_type_and_reason_count` reports messages over their limit as `DecodeMemoryLimitExceeded`. ([#16925](https://github.com/near/nearcore/pull/16925))
 * Removed the `network.experimental.direct_state_requests_disabled` option: a node always requests state directly from snapshot hosts, the default since 2.15.
+* The JSON-RPC and Rosetta RPC accept request bodies up to `rpc.limits_config.json_payload_max_size` and `rosetta_rpc.limits.input_payload_max_size` (10 MiB by default) again. Since the move to axum, bodies over 2 MiB were rejected with `413 Payload Too Large` whatever the configured limit.
 
 ## [2.15.0]
 

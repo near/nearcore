@@ -2,7 +2,7 @@
 
 pub use api::{RpcFrom, RpcInto, RpcRequest};
 use axum::Router;
-use axum::extract::{Json, Path, Query as AxumQuery, State};
+use axum::extract::{DefaultBodyLimit, Json, Path, Query as AxumQuery, State};
 use axum::http::HeaderValue;
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, StatusCode};
@@ -3243,6 +3243,9 @@ pub fn create_jsonrpc_app(
 
     app.layer(get_cors(&cors_allowed_origins))
         .layer(RequestBodyLimitLayer::new(limits_config.json_payload_max_size))
+        // Without this, axum limits the bodies read by extractors such as `Json` to 2 MiB, which
+        // overrides a larger `json_payload_max_size`.
+        .layer(DefaultBodyLimit::disable())
         .with_state(handler)
 }
 
