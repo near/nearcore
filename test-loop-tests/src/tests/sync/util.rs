@@ -1,5 +1,5 @@
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
+use crate::setup::peer_manager_actor::HandlerResult;
 use crate::setup::state::{NodeExecutionData, SharedState};
 use crate::utils::node::TestLoopNode;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
@@ -214,7 +214,7 @@ pub fn modify_header_responses(
             return HandlerResult::Unhandled(request);
         };
         let my_peer_id = network_shared_state.account_to_peer_id(&account_id);
-        let answer = Outgoing::without_request(peer_id.clone());
+        let answer = outgoing.answer(peer_id.clone());
         let responder =
             network_shared_state.senders_for_peer(&answer, &my_peer_id).client_sender.clone();
         let future = network_shared_state
