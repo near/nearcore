@@ -3,7 +3,7 @@ use super::peer_manager_actor::TestLoopPeerManagerActor;
 use super::rpc::{TestLoopRpcTransport, create_testloop_jsonrpc_router};
 use super::state::{NodeExecutionData, NodeSetupState, SharedState};
 use near_async::futures::FutureSpawnerExt;
-use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, noop};
+use near_async::messaging::{IntoMultiSender, IntoSender, LateBoundSender, Sender, noop};
 use near_async::test_loop::TestLoopV2;
 use near_async::time::Duration;
 use near_chain::resharding::resharding_actor::ReshardingActor;
@@ -23,7 +23,7 @@ use near_client::archive::cold_store_actor::create_cold_store_actor;
 use near_client::client_actor::ClientActor;
 use near_client::client_actor::ShutdownReason;
 use near_client::gc_actor::GCActor;
-use near_client::spice::chunk_executor_actor::ChunkExecutorActor;
+use near_client::spice::chunk_executor_actor::{ChunkExecutorActor, ExecutorApplyChunksDone};
 use near_client::spice::chunk_validator_actor::SpiceChunkValidatorActor;
 use near_client::spice::data_distributor_actor::SpiceDataDistributorActor;
 use near_client::sync_jobs_actor::SyncJobsActor;
@@ -79,6 +79,7 @@ pub fn setup_client(
         drop_conditions,
         disable_compiled_contract_cache,
         task_delay_fn,
+        spice_apply_result_delay_fn,
         ..
     } = shared_state;
 
@@ -477,6 +478,24 @@ pub fn setup_client(
         spice_chunk_validator_adapter.as_sender(),
     );
 
+    // Apply results go back to the executor, after the delay the test asks for, if any.
+    let apply_result_sender: Sender<ExecutorApplyChunksDone> =
+        match spice_apply_result_delay_fn.clone() {
+            None => chunk_executor_adapter.as_sender(),
+            Some(delay_fn) => {
+                let inner: Sender<ExecutorApplyChunksDone> = chunk_executor_adapter.as_sender();
+                let events = test_loop.future_spawner(identifier);
+                let account_id = account_id.clone();
+                Sender::from_fn(move |msg: ExecutorApplyChunksDone| {
+                    let inner = inner.clone();
+                    events.send_with_delay(
+                        "delayed spice apply result".to_string(),
+                        Box::new(move |_| inner.send(msg)),
+                        delay_fn(&account_id),
+                    );
+                })
+            }
+        };
     let chunk_executor_actor = ChunkExecutorActor::new(
         runtime_adapter.store().clone(),
         &chain_genesis,
@@ -486,7 +505,7 @@ pub fn setup_client(
         network_adapter.as_multi_sender(),
         validator_signer.clone(),
         Arc::new(test_loop.async_computation_spawner(identifier, task_delay)),
-        chunk_executor_adapter.as_sender(),
+        apply_result_sender,
         spice_core_writer_adapter.as_sender(),
         spice_data_distributor_adapter.as_multi_sender(),
         ChunkPersistenceConfig {

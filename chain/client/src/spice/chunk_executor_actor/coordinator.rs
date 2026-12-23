@@ -16,7 +16,7 @@ use near_async::messaging::{CanSend, Handler, Sender};
 use near_async::{MultiSend, MultiSenderFrom};
 use near_chain::spice::activation::{spice_enabled_at_head_on_startup, spice_enabled_for_block};
 use near_chain::spice::block_application::{
-    apply_block_postprocessing, apply_shard_postprocessing,
+    apply_block_postprocessing, apply_shard_postprocessing, shards_execution_still_applies,
 };
 use near_chain::spice::chunk_application::ChunkPersistenceConfig;
 use near_chain::spice::core::SpiceCoreReader;
@@ -42,7 +42,6 @@ use near_store::Store;
 use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::{HashMap, HashSet};
-use std::iter;
 use std::sync::Arc;
 use tracing::instrument;
 
@@ -72,9 +71,12 @@ pub struct ChunkExecutorActor {
     /// `ShardUId` so per-shard state can't be conflated across shard layouts.
     /// Each owns its own network-receipt buffer (no coordinator-side receipt state).
     per_shard_executors: HashMap<ShardUId, PerShardChunkExecutor>,
-    /// The final head's height when executors were last evicted: eviction runs when the final
-    /// head moves, see [`Self::reconcile_tracked_shards`].
+    /// The final execution head's height when executors were last evicted: eviction runs when the
+    /// final execution head moves, see [`Self::reconcile_tracked_shards`].
     last_eviction_height: BlockHeight,
+    /// The postprocessed blocks above the final execution head, with their heights. Blocks the final
+    /// execution head reaches are removed.
+    postprocessed_above_final_execution_head: HashMap<CryptoHash, BlockHeight>,
 
     pub(crate) validator_signer: MutableValidatorSigner,
     pub(crate) core_reader: SpiceCoreReader,
@@ -146,8 +148,8 @@ impl ChunkExecutorActor {
         // (writes go through `apply_chunk_postprocessing` with `ChunkPersistenceConfig`).
         let chain_store = store.chain_store();
         let last_eviction_height = chain_store
-            .final_head()
-            .map_or_else(|_| chain_store.get_genesis_height(), |final_head| final_head.height);
+            .spice_final_execution_head()
+            .map_or_else(|_| chain_store.get_genesis_height(), |head| head.height);
         Self {
             chain_store,
             transaction_validity_period: genesis.transaction_validity_period,
@@ -159,6 +161,7 @@ impl ChunkExecutorActor {
             myself_sender,
             per_shard_executors: HashMap::new(),
             last_eviction_height,
+            postprocessed_above_final_execution_head: HashMap::new(),
             validator_signer,
             core_reader,
             data_distributor_adapter,
@@ -266,25 +269,39 @@ impl ChunkExecutorActor {
     /// rotating in next epoch must keep executing through the boundary so it can endorse,
     /// otherwise certification stalls at the rotation.
     ///
-    /// When the final head moves, evict the executors of shards that no block from the final head
-    /// up to the head applies, and tell the data distributor that the receipt proofs into them are
-    /// no longer needed: the node applies them at no block from there on. A fork block can then
-    /// never evict an executor the canonical chain needs. The apply-done handler's graceful-drop
-    /// guard covers any in-flight apply that lands after eviction.
+    /// When the final execution head moves, evict the executors of shards that no block from the
+    /// final execution head up to the head applies, and tell the data distributor that the
+    /// receipt proofs into them are no longer needed: the node applies them at no block from
+    /// there on. A fork block can then never evict an executor the canonical chain needs. The
+    /// apply-done handler's graceful-drop guard covers any in-flight apply that lands after
+    /// eviction.
     fn reconcile_tracked_shards(&mut self, prev_hash: &CryptoHash) -> Result<Vec<ShardUId>, Error> {
         let tracked = self.shard_tracker.tracked_shard_uids_this_or_next_epoch(prev_hash)?;
         for shard_uid in &tracked {
             self.get_or_create_per_shard_executor(*shard_uid);
         }
-        let final_head = self.chain_store.final_head()?;
-        if final_head.height <= self.last_eviction_height {
+        // Every block at or below the final execution head is executed in every shard tracked in
+        // its epoch, so only the shards that some block above it applies are needed. The chain's
+        // final head can be past blocks this node has not executed yet. Before execution has a
+        // final head, keep every executor.
+        let final_execution_head = match self.chain_store.spice_final_execution_head() {
+            Ok(head) => head,
+            Err(Error::DBNotFoundErr(_)) => return Ok(tracked),
+            Err(err) => return Err(err),
+        };
+        if final_execution_head.height <= self.last_eviction_height {
             return Ok(tracked);
         }
 
-        let mut applied = HashSet::new();
-        for block_hash in iter::once(final_head.last_block_hash)
-            .chain(self.chain_store.get_processed_descendants(&final_head)?)
-        {
+        let mut applied = shards_execution_still_applies(
+            &self.chain_store,
+            self.epoch_manager.as_ref(),
+            &self.shard_tracker,
+            &final_execution_head,
+        )?;
+        // Forks above the chain's final head, whose epochs can differ from the canonical chain's.
+        let final_head = self.chain_store.final_head()?;
+        for block_hash in self.chain_store.get_processed_descendants(&final_head)? {
             applied.extend(self.shard_tracker.tracked_shard_uids_this_or_next_epoch(
                 self.chain_store.get_block_header(&block_hash)?.prev_hash(),
             )?);
@@ -303,7 +320,7 @@ impl ChunkExecutorActor {
                 change: NeedChange::NoLongerNeeded,
             });
         }
-        self.last_eviction_height = final_head.height;
+        self.last_eviction_height = final_execution_head.height;
 
         Ok(tracked)
     }
@@ -331,10 +348,7 @@ impl ChunkExecutorActor {
         }
         // A node tracking zero shards schedules no applies, so the apply-done
         // postprocess trigger never fires; postprocess the block here instead.
-        if self.all_tracked_shards_applied(block_hash)? {
-            self.postprocess_block(block_hash)?;
-        }
-        Ok(())
+        self.postprocess_in_order(block_hash)
     }
 
     /// Parks again the canonical blocks after the sync block, up to the final execution head, in
@@ -512,13 +526,51 @@ impl ChunkExecutorActor {
             );
             return Ok(());
         }
-        // Each tracked shard's apply-done lands here; postprocess the block once all
-        // of them are applied. `postprocess_block` is idempotent, so being driven here
-        // repeatedly is harmless.
-        if self.all_tracked_shards_applied(block_hash)? {
-            self.postprocess_block(block_hash)?;
+        // Each tracked shard's apply-done lands here. Postprocessing is idempotent, so being
+        // driven here repeatedly is harmless.
+        self.postprocess_in_order(block_hash)
+    }
+
+    /// Postprocesses `block_hash` and then its children, each once its tracked shards are applied
+    /// and its parent is postprocessed. Tracked shards change at epoch boundaries, so without the
+    /// parent check the heads could pass a block whose shards are not applied yet.
+    fn postprocess_in_order(&mut self, block_hash: &CryptoHash) -> Result<(), Error> {
+        let mut pending = vec![*block_hash];
+        while let Some(block_hash) = pending.pop() {
+            if self.postprocessed(&block_hash)?
+                || !self.all_tracked_shards_applied(&block_hash)?
+                || !self.parent_postprocessed(&block_hash)?
+            {
+                continue;
+            }
+            self.postprocess_block(&block_hash)?;
+            pending.extend(self.chain_store.get_all_next_block_hashes(&block_hash));
         }
         Ok(())
+    }
+
+    fn parent_postprocessed(&self, block_hash: &CryptoHash) -> Result<bool, Error> {
+        let prev_hash = *self.chain_store.get_block_header(block_hash)?.prev_hash();
+        // Block processing executed a block before spice, so the chunk executor never
+        // postprocesses it.
+        if !spice_enabled_for_block(&self.chain_store, &prev_hash)? {
+            return Ok(true);
+        }
+        self.postprocessed(&prev_hash)
+    }
+
+    fn postprocessed(&self, block_hash: &CryptoHash) -> Result<bool, Error> {
+        if self.postprocessed_above_final_execution_head.contains_key(block_hash) {
+            return Ok(true);
+        }
+        let final_execution_head = match self.chain_store.spice_final_execution_head() {
+            Ok(head) => head,
+            // No final execution head yet: nothing is postprocessed.
+            Err(Error::DBNotFoundErr(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let height = self.chain_store.get_block_header(block_hash)?.height();
+        Ok(height <= final_execution_head.height)
     }
 
     /// Local-path fanout: the receipts `block_hash` sends in `outgoing_proofs` are already on disk,
@@ -580,6 +632,7 @@ impl ChunkExecutorActor {
         apply_block_postprocessing(
             self.runtime_adapter.as_ref(),
             self.epoch_manager.as_ref(),
+            &self.shard_tracker,
             &self.chain_store,
             &block,
         )?;
@@ -588,6 +641,9 @@ impl ChunkExecutorActor {
         for executor in self.per_shard_executors.values_mut() {
             executor.drop_forks_up_to(final_execution_head.height);
         }
+        self.postprocessed_above_final_execution_head.insert(*block_hash, block.header().height());
+        self.postprocessed_above_final_execution_head
+            .retain(|_, height| *height > final_execution_head.height);
 
         if let Err(err) = self.advertise_snapshot_if_certified() {
             tracing::error!(target: "state_snapshot", ?err, %block_hash, "failed to announce the state snapshot");
