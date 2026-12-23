@@ -25,6 +25,16 @@ fn post_kickout_version() -> ProtocolVersion {
     ProtocolFeature::EarlyKickout.protocol_version()
 }
 
+/// Any protocol version strictly below `DomainSeparatedMessageSigning` but at or above
+/// `EarlyKickout`, so [`VersionedPartialEncodedStateWitness::new`] still picks V2.
+fn pre_domain_separation_version() -> ProtocolVersion {
+    ProtocolFeature::DomainSeparatedMessageSigning.protocol_version().checked_sub(1).unwrap()
+}
+
+fn post_domain_separation_version() -> ProtocolVersion {
+    ProtocolFeature::DomainSeparatedMessageSigning.protocol_version()
+}
+
 fn make_witness(
     signer: &ValidatorSigner,
     protocol_version: ProtocolVersion,
@@ -62,7 +72,8 @@ fn test_v1_construction_and_accessors() {
 fn test_version_label() {
     let signer = test_signer();
     assert_eq!(make_witness(&signer, pre_kickout_version()).version_label(), "v1");
-    assert_eq!(make_witness(&signer, post_kickout_version()).version_label(), "v2");
+    assert_eq!(make_witness(&signer, pre_domain_separation_version()).version_label(), "v2");
+    assert_eq!(make_witness(&signer, post_domain_separation_version()).version_label(), "v3");
 }
 
 #[test]
@@ -189,6 +200,74 @@ fn test_coexistence_v1_and_v2_both_accepted() {
         assert_eq!(witness, &decoded, "{label} borsh round-trip");
         assert!(decoded.verify(&signer.public_key()), "{label} verify");
     }
+}
+
+/// Under `DomainSeparatedMessageSigning`, `new` picks the V3 variant: the signature wraps the
+/// inner payload in a `SignedMessage`, and `verify` routes through
+/// `SignedMessage::check_signature` with the `SigningDomain::PartialEncodedStateWitness`
+/// domain. Protects the field accessors against a future refactor of the SignedMessage
+/// wrapping that would leak a pre-feature byte layout.
+#[test]
+fn test_v3_construction_and_accessors() {
+    let signer = test_signer();
+    let w = make_witness(&signer, post_domain_separation_version());
+    assert!(matches!(w, VersionedPartialEncodedStateWitness::V3(_)));
+
+    let expected_hash = CryptoHash::hash_bytes(b"prev_block");
+    let expected_anchor = CryptoHash::hash_bytes(b"prev_prev_block");
+    assert_eq!(w.prev_block_hash(), Some(&expected_hash));
+    assert_eq!(w.prev_prev_block_hash(), Some(&expected_anchor));
+    assert_eq!(w.part_ord(), 0);
+    assert_eq!(w.part_size(), 17);
+    assert_eq!(w.encoded_length(), 17);
+    assert!(w.verify(&signer.public_key()));
+    assert!(!w.verify(&create_test_signer("wrong_account").public_key()));
+}
+
+/// A V3 signature does not verify when grafted onto a V2 struct — the signing hash is
+/// derived from the domain constant, not a wire field, so V2's byte-level verify path
+/// rejects it. This is the V2/V3 analogue of
+/// `test_v2_signature_differentiator_prevents_cross_version_replay`.
+#[test]
+fn test_v3_signing_domain_prevents_cross_version_replay() {
+    let signer = test_signer();
+    let v2 = make_witness(&signer, pre_domain_separation_version());
+    let v3 = make_witness(&signer, post_domain_separation_version());
+    assert!(matches!(v2, VersionedPartialEncodedStateWitness::V2(_)));
+    assert!(matches!(v3, VersionedPartialEncodedStateWitness::V3(_)));
+
+    // Sanity: honest witnesses verify under their own scheme.
+    assert!(v2.verify(&signer.public_key()));
+    assert!(v3.verify(&signer.public_key()));
+
+    // Both schemes sign a 32-byte hash input but derive it incompatibly, so the raw signature
+    // bytes from V3 do not verify V2's reconstructed signed bytes, and vice versa.
+    let v3_sig = match &v3 {
+        VersionedPartialEncodedStateWitness::V3(w) => w.signature().clone(),
+        _ => panic!("expected V3"),
+    };
+    let mut v2_for_graft = v2.clone();
+    match &mut v2_for_graft {
+        VersionedPartialEncodedStateWitness::V2(w) => {
+            w.signature = v3_sig;
+        }
+        _ => panic!("expected V2"),
+    }
+    assert!(
+        !v2_for_graft.verify(&signer.public_key()),
+        "V3 signature must not verify against V2 inner",
+    );
+}
+
+#[test]
+fn test_borsh_roundtrip_v3() {
+    let signer = test_signer();
+    let w = make_witness(&signer, post_domain_separation_version());
+    let bytes = borsh::to_vec(&w).unwrap();
+    let decoded: VersionedPartialEncodedStateWitness = borsh::from_slice(&bytes).unwrap();
+    assert_eq!(w, decoded);
+    assert_eq!(bytes[0], 2, "V3 discriminant must be 2");
+    assert!(decoded.verify(&signer.public_key()));
 }
 
 #[test]
