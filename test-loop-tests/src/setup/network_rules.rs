@@ -86,23 +86,26 @@ impl Scope {
     }
 }
 
+/// What a rule does with the messages in its scope.
+enum RuleKind {
+    /// Cuts the direct link: drops every message that is not routed, answers and messages that
+    /// carry no request included.
+    CutLink,
+    /// Drops the requests that match.
+    Drop(NetworkRequestsMatcher),
+    /// Reports the requests that match, and lets them through.
+    Observe(NetworkRequestsMatcher, Observer),
+}
+
 struct Rule {
     scope: Scope,
-    /// `None`: every message, answers and messages that carry no request included.
-    matches: Option<NetworkRequestsMatcher>,
-    /// `None`: the rule drops what it matches.
-    observe: Option<Observer>,
+    kind: RuleKind,
     handle: RuleHandle,
 }
 
 impl Rule {
-    /// Whether the rule applies to a message carrying `request`, or no request at all.
-    fn matches(&self, request: Option<&NetworkRequests>) -> bool {
-        match (&self.matches, request) {
-            (None, _) => true,
-            (Some(matches), Some(request)) => matches.matches(request),
-            (Some(_), None) => false,
-        }
+    fn cuts_link(&self) -> bool {
+        matches!(self.kind, RuleKind::CutLink)
     }
 }
 
@@ -129,7 +132,7 @@ impl<'a> TestLoopNodeNetwork<'a> {
 
     /// From now on the node drops every request it sends that `matches`, once per request.
     pub fn drop_messages(&self, matches: NetworkRequestsMatcher) -> RuleHandle {
-        self.rules.add(self.sent(), Some(matches), None)
+        self.rules.add(self.sent(), RuleKind::Drop(matches))
     }
 
     /// From now on `observe` reports every request the node sends that `matches` and the rules
@@ -139,14 +142,14 @@ impl<'a> TestLoopNodeNetwork<'a> {
         matches: NetworkRequestsMatcher,
         observe: impl Fn(&NetworkRequests) + Send + Sync + 'static,
     ) -> RuleHandle {
-        self.rules.add(self.sent(), Some(matches), Some(Box::new(observe)))
+        self.rules.add(self.sent(), RuleKind::Observe(matches, Box::new(observe)))
     }
 
     /// From now on no request that `matches` reaches the node, from any sender. The other
     /// recipients of the request are not affected: a block broadcast can be dropped for this
     /// node alone. See [`NetworkRules::delivers`] for what a delivery rule cannot see.
     pub fn drop_incoming(&self, matches: NetworkRequestsMatcher) -> RuleHandle {
-        self.rules.add(self.delivered(), Some(matches), None)
+        self.rules.add(self.delivered(), RuleKind::Drop(matches))
     }
 
     /// From now on `observe` reports every request that `matches` and reaches the node, once
@@ -156,19 +159,21 @@ impl<'a> TestLoopNodeNetwork<'a> {
         matches: NetworkRequestsMatcher,
         observe: impl Fn(&NetworkRequests) + Send + Sync + 'static,
     ) -> RuleHandle {
-        self.rules.add(self.delivered(), Some(matches), Some(Box::new(observe)))
+        self.rules.add(self.delivered(), RuleKind::Observe(matches, Box::new(observe)))
     }
 
     /// From now on the node drops every request that `matches` on its way to `to`. The node's
     /// other recipients are not affected: a block broadcast can be dropped for `to` alone.
     pub fn drop_messages_to(&self, to: &AccountId, matches: NetworkRequestsMatcher) -> RuleHandle {
         let scope = Scope::Delivered { to: to.clone(), from: Some(self.account_id.clone()) };
-        self.rules.add(scope, Some(matches), None)
+        self.rules.add(scope, RuleKind::Drop(matches))
     }
 
     /// From now on nothing travels between the node and `peers`, either way, answers included,
     /// except what production routes through other nodes or connections: state sync, spice data
     /// and chunk part requests with their responses. Spice endorsements are cut like the rest.
+    /// To cut the node off completely, disconnect it from every other node, and also drop all
+    /// requests with [`Self::drop_messages`] and [`Self::drop_incoming`].
     pub fn disconnect(&self, peers: &[AccountId]) -> RuleHandle {
         self.rules.disconnect(self.account_id, peers)
     }
@@ -223,14 +228,9 @@ struct Inner {
 
 impl NetworkRules {
     /// Adds a rule after the rules added before, and forgets the removed ones.
-    fn add(
-        &self,
-        scope: Scope,
-        matches: Option<NetworkRequestsMatcher>,
-        observe: Option<Observer>,
-    ) -> RuleHandle {
+    fn add(&self, scope: Scope, kind: RuleKind) -> RuleHandle {
         let handle = RuleHandle::default();
-        self.add_with_handle(&handle, scope, matches, observe);
+        self.add_with_handle(&handle, scope, kind);
         handle
     }
 
@@ -243,17 +243,11 @@ impl NetworkRules {
         account_id: &AccountId,
         matches: NetworkRequestsMatcher,
     ) {
-        self.add_with_handle(handle, Scope::Sent(account_id.clone()), Some(matches), None);
+        self.add_with_handle(handle, Scope::Sent(account_id.clone()), RuleKind::Drop(matches));
     }
 
-    fn add_with_handle(
-        &self,
-        handle: &RuleHandle,
-        scope: Scope,
-        matches: Option<NetworkRequestsMatcher>,
-        observe: Option<Observer>,
-    ) {
-        let rule = Rule { scope, matches, observe, handle: handle.clone() };
+    fn add_with_handle(&self, handle: &RuleHandle, scope: Scope, kind: RuleKind) {
+        let rule = Rule { scope, kind, handle: handle.clone() };
         let mut inner = self.0.lock();
         inner.rules.retain(|rule| !rule.handle.removed());
         inner.rules.push(Arc::new(rule));
@@ -266,8 +260,8 @@ impl NetworkRules {
         for peer in peers {
             let to_peer = Scope::Delivered { to: peer.clone(), from: Some(account_id.clone()) };
             let from_peer = Scope::Delivered { to: account_id.clone(), from: Some(peer.clone()) };
-            self.add_with_handle(&handle, to_peer, None, None);
-            self.add_with_handle(&handle, from_peer, None, None);
+            self.add_with_handle(&handle, to_peer, RuleKind::CutLink);
+            self.add_with_handle(&handle, from_peer, RuleKind::CutLink);
         }
         handle
     }
@@ -275,7 +269,7 @@ impl NetworkRules {
     /// Removes every cut link, whoever added it: a ban included.
     pub(crate) fn reconnect_all(&self) {
         for rule in &self.0.lock().rules {
-            if rule.matches.is_none() {
+            if rule.cuts_link() {
                 rule.handle.remove();
             }
         }
@@ -305,7 +299,7 @@ impl NetworkRules {
     pub(crate) fn needs_request(&self) -> bool {
         self.0.lock().rules.iter().any(|rule| {
             matches!(rule.scope, Scope::Delivered { .. })
-                && rule.matches.is_some()
+                && !rule.cuts_link()
                 && !rule.handle.removed()
         })
     }
@@ -320,9 +314,9 @@ impl NetworkRules {
 
     /// Runs a message from `from` to `to` through the delivery rules of `to` that cover `from`,
     /// and says whether it reaches `to`. `request` is the request the message carries, or
-    /// `None` for a message without one, such as an answer, which only the rules without a
-    /// matcher see. The answers to block, header and state sync requests are such messages. A
-    /// `routed` message gets past the rules without a matcher, which cut only the direct link.
+    /// `None` for a message without one, such as an answer, which only cut links stop. The
+    /// answers to block, header and state sync requests are such messages. A `routed` message gets
+    /// past cut links.
     pub(crate) fn delivers(
         &self,
         from: &AccountId,
@@ -332,7 +326,7 @@ impl NetworkRules {
     ) -> bool {
         let mut rules = self.rules_where(|scope| scope.covers_delivery(from, to));
         if routed {
-            rules.retain(|rule| rule.matches.is_some());
+            rules.retain(|rule| !rule.cuts_link());
         }
         run(&rules, request)
     }
@@ -349,15 +343,22 @@ impl NetworkRules {
 /// that drops it stops it. Returns whether it goes on.
 fn run(rules: &[Arc<Rule>], request: Option<&NetworkRequests>) -> bool {
     for rule in rules {
-        if rule.handle.removed() || !rule.matches(request) {
+        if rule.handle.removed() {
             continue;
         }
+        let observe = match (&rule.kind, request) {
+            (RuleKind::CutLink, _) => None,
+            (RuleKind::Drop(matches), Some(request)) if matches.matches(request) => None,
+            (RuleKind::Observe(matches, observe), Some(request)) if matches.matches(request) => {
+                Some((observe, request))
+            }
+            _ => continue,
+        };
         rule.handle.0.matched.fetch_add(1, Ordering::Relaxed);
-        match (&rule.observe, request) {
-            (None, _) => return false,
-            (Some(observe), Some(request)) => observe(request),
-            (Some(_), None) => unreachable!("an observer always has a matcher"),
-        }
+        let Some((observe, request)) = observe else {
+            return false;
+        };
+        observe(request);
     }
     true
 }

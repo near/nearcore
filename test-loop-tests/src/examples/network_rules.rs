@@ -168,8 +168,9 @@ fn test_drop_messages_to_node() {
     assert_eq!(received.matched(), sent_by_others, "a block of node 1 or 2 missed node 3");
 }
 
-/// Node 3 is cut off from the others, both ways, answers included, so it cannot fetch the
-/// blocks it missed either. Once reconnected it catches up.
+/// Node 3's direct links to the others are cut, both ways, so it gets no blocks and cannot fetch
+/// the ones it missed either. Once reconnected it catches up. Routed messages such as chunk part
+/// requests still get through, see `disconnect`.
 #[test]
 fn test_disconnect_node() {
     init_test_logger();
