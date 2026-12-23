@@ -528,15 +528,8 @@ impl BlockAction for AccountDeletedAfterSplit {
                     // because that method uses node.head().last_block_hash, which is the
                     // head of a single node. With shard shuffling enabled, nodes can be at
                     // different heights, and the chunk producer that processes the tx might
-                    // not know about that block hash yet. The block at the minimum head
-                    // height across all nodes is known by every node.
-                    let block_hash = nodes
-                        .all
-                        .iter()
-                        .map(|node| node.head())
-                        .min_by_key(|head| head.height)
-                        .unwrap()
-                        .last_block_hash;
+                    // not know about that block hash yet.
+                    let block_hash = get_anchor_hash(&nodes.clients());
                     let signer = create_user_test_signer(&account_id);
                     let nonce = request_node.get_next_nonce(&account_id);
                     let tx = SignedTransaction::delete_account(
