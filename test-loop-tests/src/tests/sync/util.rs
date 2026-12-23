@@ -1,5 +1,5 @@
 use crate::setup::env::TestLoopEnv;
-use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
+use crate::setup::peer_manager_actor::HandlerResult;
 use crate::setup::state::{NodeExecutionData, SharedState};
 use crate::utils::node::TestLoopNode;
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
@@ -146,11 +146,11 @@ pub fn run_until_synced(
     );
 }
 
-/// Restrict a node to only communicate with a single source peer.
+/// Restrict a node to a single direct peer.
 ///
-/// Blocks bidirectional traffic between `new_node_idx` and every node
-/// except `source_node_idx`. Reconnects every cut link first to clear
-/// any previous restrictions.
+/// Cuts the direct links, both ways, between `new_node_idx` and every node except
+/// `source_node_idx`. State sync, spice data and chunk part requests still reach every node.
+/// Reconnects every cut link first to clear any previous restrictions.
 pub fn restrict_to_single_peer(
     shared_state: &SharedState,
     node_datas: &[NodeExecutionData],
@@ -214,7 +214,7 @@ pub fn modify_header_responses(
             return HandlerResult::Unhandled(request);
         };
         let my_peer_id = network_shared_state.account_to_peer_id(&account_id);
-        let answer = Outgoing::without_request(peer_id.clone());
+        let answer = outgoing.answer(peer_id.clone());
         let responder =
             network_shared_state.senders_for_peer(&answer, &my_peer_id).client_sender.clone();
         let future = network_shared_state

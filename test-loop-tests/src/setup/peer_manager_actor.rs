@@ -301,14 +301,39 @@ pub(crate) struct Outgoing {
     from: PeerId,
     /// A copy of the request, only while a delivery rule matches on requests.
     request: Option<NetworkRequests>,
+    /// Whether the message gets past cut links, see [`is_routed`].
+    routed: bool,
 }
 
 impl Outgoing {
-    /// A message from `from` that carries no request, such as the answer to one: only the
+    /// A message from `from` that carries no request, such as an announcement: only the
     /// rules that cut the link see it.
-    pub(crate) fn without_request(from: PeerId) -> Self {
-        Self { from, request: None }
+    fn without_request(from: PeerId) -> Self {
+        Self { from, request: None, routed: false }
     }
+
+    /// The answer `from` sends to this message, routed if this message is.
+    pub(crate) fn answer(&self, from: PeerId) -> Self {
+        Self { from, request: None, routed: self.routed }
+    }
+}
+
+/// Whether `request` gets past cut links, as production does not need the two nodes to be peers for
+/// it. The rules that match on requests still apply. Covers what a node that produces nothing needs
+/// to sync and keep executing: the spice data distributor's messages and chunk part requests and
+/// responses, which production routes across multiple hops, and state sync, for which the requester
+/// opens a Tier3 connection to the host.
+fn is_routed(request: &NetworkRequests) -> bool {
+    matches!(
+        request,
+        NetworkRequests::SpicePartialData { .. }
+            | NetworkRequests::SpiceDataRequest { .. }
+            | NetworkRequests::SpiceChunkContractAccesses(..)
+            | NetworkRequests::PartialEncodedChunkRequest { .. }
+            | NetworkRequests::PartialEncodedChunkResponse { .. }
+            | NetworkRequests::StateRequestHeader { .. }
+            | NetworkRequests::StateRequestPart { .. }
+    )
 }
 
 struct TestLoopNetworkSharedStateInner {
@@ -446,8 +471,9 @@ impl TestLoopNetworkSharedState {
     pub(crate) fn outgoing(&self, account_id: &AccountId, request: &NetworkRequests) -> Outgoing {
         let guard = self.0.lock();
         let from = guard.account_to_peer_id[account_id].clone();
+        let routed = is_routed(request);
         let request = guard.rules.needs_request().then(|| request.clone());
-        Outgoing { from, request }
+        Outgoing { from, request, routed }
     }
 
     pub(crate) fn account_to_peer_id(&self, account_id: &AccountId) -> PeerId {
@@ -514,7 +540,7 @@ impl TestLoopNetworkSharedState {
         let Some((from, to)) = accounts else {
             return true;
         };
-        rules.delivers(&from, &to, outgoing.request.as_ref())
+        rules.delivers(&from, &to, outgoing.request.as_ref(), outgoing.routed)
     }
 
     /// The senders `outgoing` reaches `peer_id` through: the ones that drop everything when
@@ -552,17 +578,6 @@ impl TestLoopNetworkSharedState {
             .filter(|recipient| self.delivers(outgoing, &self.account_to_peer_id(recipient)))
             .cloned()
             .collect()
-    }
-
-    /// Returns senders for the given peer, past the delivery rules.
-    /// Used for state sync, which in production uses Tier3 connections that the
-    /// requester opens to the host, whether or not the two are peers.
-    fn senders_for_peer_direct(&self, peer_id: &PeerId) -> Arc<OneClientSenders> {
-        let guard = self.0.lock();
-        if guard.unresponsive_peer_ids.contains(peer_id) {
-            return guard.drop_events_senders.clone();
-        }
-        guard.senders.get(peer_id).unwrap().clone()
     }
 
     fn generate_route_back(&self, peer_id: &PeerId) -> CryptoHash {
@@ -839,7 +854,7 @@ fn network_message_to_view_client_handler(
             NetworkRequests::BlockHeadersRequest { hashes, peer_id } => {
                 let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
                 let responder = shared_state
-                    .senders_for_peer(&Outgoing::without_request(peer_id.clone()), &my_peer_id)
+                    .senders_for_peer(&outgoing.answer(peer_id.clone()), &my_peer_id)
                     .client_sender
                     .clone();
                 let future = shared_state
@@ -862,7 +877,7 @@ fn network_message_to_view_client_handler(
             NetworkRequests::BlockRequest { hash, peer_id } => {
                 let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
                 let responder = shared_state
-                    .senders_for_peer(&Outgoing::without_request(peer_id.clone()), &my_peer_id)
+                    .senders_for_peer(&outgoing.answer(peer_id.clone()), &my_peer_id)
                     .client_sender
                     .clone();
                 let future = shared_state
@@ -978,83 +993,91 @@ fn network_message_to_partial_witness_handler(
 
 /// Handles state sync network messages: snapshot host advertisements and
 /// state part/header requests. In production a requester opens a Tier3
-/// connection to the host, whether or not the two are peers, so we bypass the
-/// peer blocklist via `senders_for_peer_direct`.
+/// connection to the host, whether or not the two are peers, so requests and
+/// answers get past cut links, see [`is_routed`].
 fn network_message_to_state_sync_handler(
     my_account_id: &AccountId,
     shared_state: TestLoopNetworkSharedState,
     future_spawner: Arc<dyn FutureSpawner>,
 ) -> NetworkRequestHandler {
     let my_account_id = my_account_id.clone();
-    Box::new(move |request| match request {
-        NetworkRequests::SnapshotHostEvent(event) => {
-            match event {
-                SnapshotHostEvent::SnapshotCreated { shards, .. } => {
-                    shared_state.register_snapshot_host(&my_account_id, &shards);
+    Box::new(move |request| {
+        let outgoing = shared_state.outgoing(&my_account_id, &request);
+        match request {
+            NetworkRequests::SnapshotHostEvent(event) => {
+                match event {
+                    SnapshotHostEvent::SnapshotCreated { shards, .. } => {
+                        shared_state.register_snapshot_host(&my_account_id, &shards);
+                    }
+                    SnapshotHostEvent::ChainProgressed { .. } => {}
                 }
-                SnapshotHostEvent::ChainProgressed { .. } => {}
+                HandlerResult::Handled(NetworkResponses::NoResponse)
             }
-            HandlerResult::Handled(NetworkResponses::NoResponse)
-        }
-        NetworkRequests::StateRequestHeader { shard_id, sync_hash, .. } => {
-            let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
-            let Some(target_peer_id) = shared_state.select_snapshot_host(&my_account_id, shard_id)
-            else {
-                return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
-            };
-
-            let senders = shared_state.senders_for_peer_direct(&target_peer_id);
-            let responder = shared_state.senders_for_peer_direct(&my_peer_id);
-            let response_peer_id = target_peer_id.clone();
-            let request_future = senders
-                .state_request_sender
-                .state_request_header
-                .send_async(StateRequestHeader { shard_id, sync_hash });
-
-            future_spawner.spawn("handle StateRequestHeader", async move {
-                let Ok(response) = request_future.await else {
-                    return;
+            NetworkRequests::StateRequestHeader { shard_id, sync_hash, .. } => {
+                let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
+                let Some(target_peer_id) =
+                    shared_state.select_snapshot_host(&my_account_id, shard_id)
+                else {
+                    return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
                 };
-                let update =
-                    state_request_update(response, shard_id, sync_hash, PartOrHeader::Header);
-                let future = responder.client_sender.send_async(
-                    StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
-                );
-                drop(future);
-            });
 
-            HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
-        }
-        NetworkRequests::StateRequestPart { shard_id, sync_hash, part_idx, .. } => {
-            let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
-            let Some(target_peer_id) = shared_state.select_snapshot_host(&my_account_id, shard_id)
-            else {
-                return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
-            };
+                let senders = shared_state.senders_for_peer(&outgoing, &target_peer_id);
+                let answer = outgoing.answer(target_peer_id.clone());
+                let responder = shared_state.senders_for_peer(&answer, &my_peer_id);
+                let response_peer_id = target_peer_id.clone();
+                let request_future = senders
+                    .state_request_sender
+                    .state_request_header
+                    .send_async(StateRequestHeader { shard_id, sync_hash });
 
-            let senders = shared_state.senders_for_peer_direct(&target_peer_id);
-            let responder = shared_state.senders_for_peer_direct(&my_peer_id);
-            let response_peer_id = target_peer_id.clone();
-            let request_future = senders
-                .state_request_sender
-                .state_request_part
-                .send_async(StateRequestPart { shard_id, sync_hash, part_idx });
+                future_spawner.spawn("handle StateRequestHeader", async move {
+                    let Ok(response) = request_future.await else {
+                        return;
+                    };
+                    let update =
+                        state_request_update(response, shard_id, sync_hash, PartOrHeader::Header);
+                    let future = responder.client_sender.send_async(
+                        StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
+                    );
+                    drop(future);
+                });
 
-            future_spawner.spawn("handle StateRequestPart", async move {
-                let Ok(response) = request_future.await else {
-                    return;
+                HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
+            }
+            NetworkRequests::StateRequestPart { shard_id, sync_hash, part_idx, .. } => {
+                let my_peer_id = shared_state.account_to_peer_id(&my_account_id);
+                let Some(target_peer_id) =
+                    shared_state.select_snapshot_host(&my_account_id, shard_id)
+                else {
+                    return HandlerResult::Handled(NetworkResponses::NoDestinationsAvailable);
                 };
-                let part_or_header = PartOrHeader::Part { part_idx };
-                let update = state_request_update(response, shard_id, sync_hash, part_or_header);
-                let future = responder.client_sender.send_async(
-                    StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
-                );
-                drop(future);
-            });
 
-            HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
+                let senders = shared_state.senders_for_peer(&outgoing, &target_peer_id);
+                let answer = outgoing.answer(target_peer_id.clone());
+                let responder = shared_state.senders_for_peer(&answer, &my_peer_id);
+                let response_peer_id = target_peer_id.clone();
+                let request_future = senders
+                    .state_request_sender
+                    .state_request_part
+                    .send_async(StateRequestPart { shard_id, sync_hash, part_idx });
+
+                future_spawner.spawn("handle StateRequestPart", async move {
+                    let Ok(response) = request_future.await else {
+                        return;
+                    };
+                    let part_or_header = PartOrHeader::Part { part_idx };
+                    let update =
+                        state_request_update(response, shard_id, sync_hash, part_or_header);
+                    let future = responder.client_sender.send_async(
+                        StateRequestUpdateMessage { peer_id: response_peer_id, update }.span_wrap(),
+                    );
+                    drop(future);
+                });
+
+                HandlerResult::Handled(NetworkResponses::SelectedDestination(target_peer_id))
+            }
+            _ => HandlerResult::Unhandled(request),
         }
-        _ => HandlerResult::Unhandled(request),
     })
 }
 
@@ -1121,7 +1144,8 @@ fn network_message_to_shards_manager_handler(
                 HandlerResult::Handled(NetworkResponses::NoResponse)
             }
             NetworkRequests::PartialEncodedChunkResponse { route_back, response } => {
-                // Use route_back information to send the response back to the correct client.
+                // Use route_back information to send the response back to the correct client. In
+                // production it is routed back along the request's path, past cut links too.
                 shared_state
                     .senders_for_route_back(&outgoing, &route_back)
                     .shards_manager_sender
