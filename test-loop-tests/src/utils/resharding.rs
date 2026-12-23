@@ -280,7 +280,7 @@ impl BlockAction for BurnGasTraffic {
 
 /// Reads the indices trie node of the parent shard and of both child shards at every block, and
 /// asserts the read succeeds on each shard the request node tracks. A shard without a chunk extra
-/// reads as `None`, and a missing key reads as the default value, as in the checks this replaces.
+/// reads as `None`, and a missing key reads as the default value.
 pub(crate) struct IndicesTrieNodeReadableCheck<Indices> {
     trie_key: TrieKey,
     parent_shard_uid: ShardUId,

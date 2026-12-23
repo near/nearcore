@@ -1034,8 +1034,7 @@ impl ReshardingTest {
         self.env.node_runner(node_index).run_until(|node| node.head().height >= height, timeout);
     }
 
-    /// Runs until the node's head is this height, for steps the old loop actions ran at that height
-    /// and nowhere else. A skipped height fails the test instead of moving the step to a later one.
+    /// Runs until the node's head is exactly this height. Panics if the node skips the height.
     fn run_until_node_height_exactly(&mut self, node_index: usize, height: BlockHeight) {
         self.run_until_node_height(node_index, height);
         let head_height = self.node(node_index).head().height;
@@ -1113,9 +1112,9 @@ impl ReshardingTest {
     }
 
     /// Runs until the final outcome of every transaction is a success, reading from the request
-    /// node on each stop condition call. A transaction whose outcome is not stored yet counts as
-    /// unfinished, which is what the large receipt test needs and the partial outcome wait treats
-    /// as a failure.
+    /// node on each stop condition call. Panics if a transaction failed. Unlike in
+    /// `run_until_txs_succeeded`, a transaction whose outcome is not stored yet counts as
+    /// unfinished.
     fn run_until_final_outcomes_succeeded(&mut self, txs: &[CryptoHash]) {
         let timeout = self.timeout();
         let mut unfinished_txs: Vec<CryptoHash> = txs.to_vec();
