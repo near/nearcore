@@ -2196,9 +2196,8 @@ impl Runtime {
 
         let delayed_receipts = DelayedReceiptQueueWrapper::new(
             DelayedReceiptQueue::load(&processing_state.state_update)?,
-            epoch_info_provider,
+            epoch_info_provider.shard_layout(&apply_state.epoch_id)?,
             apply_state.shard_id,
-            apply_state.epoch_id,
         );
 
         // Bandwidth scheduler should be run for every chunk, including the missing ones.
@@ -3839,7 +3838,7 @@ impl<'a> ApplyProcessingState<'a> {
     fn into_processing_receipt_state(
         self,
         incoming_receipts: &'a [Receipt],
-        delayed_receipts: DelayedReceiptQueueWrapper<'a>,
+        delayed_receipts: DelayedReceiptQueueWrapper,
     ) -> ApplyProcessingReceiptState<'a> {
         let pipeline_manager = pipelining::ReceiptPreparationPipeline::new(
             Arc::clone(&self.apply_state.config),
@@ -3891,7 +3890,7 @@ struct ApplyProcessingReceiptState<'a> {
     /// a receipt which should be processed immediately after the receipt that produced it.
     instant_receipts: VecDeque<Receipt>,
     incoming_receipts: &'a [Receipt],
-    delayed_receipts: DelayedReceiptQueueWrapper<'a>,
+    delayed_receipts: DelayedReceiptQueueWrapper,
     pipeline_manager: pipelining::ReceiptPreparationPipeline,
     processed_receipts: Vec<ProcessedReceipt>,
     receipt_to_tx: Vec<(CryptoHash, ReceiptToTxInfo)>,

@@ -700,15 +700,15 @@ pub fn bootstrap_congestion_info(
 ///
 /// We use positive added and removed values to avoid integer conversions with
 /// the associated additional overflow conditions.
-pub(crate) struct DelayedReceiptQueueWrapper<'a> {
+pub(crate) struct DelayedReceiptQueueWrapper {
     // The delayed receipt queue.
     queue: DelayedReceiptQueue,
 
-    // Epoch_info_provider, shard_id, and epoch_id are used to determine
-    // if a receipt belongs to the current shard or not after a resharding event.
-    epoch_info_provider: &'a dyn EpochInfoProvider,
+    // Shard_layout and shard_id are used to determine if a receipt belongs to the
+    // current shard or not after a resharding event. The layout is read once per
+    // chunk, because reading it clones it.
+    shard_layout: ShardLayout,
     shard_id: ShardId,
-    epoch_id: EpochId,
 
     // Accumulated changes in gas and bytes for congestion info calculations.
     new_delayed_gas: Gas,
@@ -717,18 +717,12 @@ pub(crate) struct DelayedReceiptQueueWrapper<'a> {
     removed_delayed_bytes: u64,
 }
 
-impl<'a> DelayedReceiptQueueWrapper<'a> {
-    pub fn new(
-        queue: DelayedReceiptQueue,
-        epoch_info_provider: &'a dyn EpochInfoProvider,
-        shard_id: ShardId,
-        epoch_id: EpochId,
-    ) -> Self {
+impl DelayedReceiptQueueWrapper {
+    pub fn new(queue: DelayedReceiptQueue, shard_layout: ShardLayout, shard_id: ShardId) -> Self {
         Self {
             queue,
-            epoch_info_provider,
+            shard_layout,
             shard_id,
-            epoch_id,
             new_delayed_gas: Gas::ZERO,
             new_delayed_bytes: 0,
             removed_delayed_gas: Gas::ZERO,
@@ -762,12 +756,8 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
     // With ReshardingV3, it's possible for a chunk to have delayed receipts that technically
     // belong to the sibling shard before a resharding event.
     // Here, we answer whether a receipt belongs to the current shard_id.
-    //
-    // TODO(perf) - read the shard layout once per queue read, not per receipt,
-    // to avoid cloning it every time.
     fn is_for_this_shard(&self, receipt: &StateStoredReceipt) -> bool {
-        let shard_layout = self.epoch_info_provider.shard_layout(&self.epoch_id).unwrap();
-        let receipt_shard_id = receipt.get_receipt().receiver_shard_id(&shard_layout).unwrap();
+        let receipt_shard_id = receipt.get_receipt().receiver_shard_id(&self.shard_layout).unwrap();
         receipt_shard_id == self.shard_id
     }
 
@@ -825,7 +815,7 @@ impl<'a> DelayedReceiptQueueWrapper<'a> {
 
     /// Yields one item per queue entry read, so that a caller which bounds how
     /// many entries it reads counts the entries left to a sibling shard too.
-    pub(crate) fn peek_iter(
+    pub(crate) fn peek_iter<'a>(
         &'a self,
         trie_update: &'a TrieUpdate,
     ) -> impl Iterator<Item = IteratedReceipt<StateStoredReceipt<'static>>> + 'a {
@@ -932,9 +922,13 @@ mod tests {
     }
 
     fn test_receipt(nonce: u64) -> Receipt {
+        test_receipt_to("bob.near", nonce)
+    }
+
+    fn test_receipt_to(receiver_id: &str, nonce: u64) -> Receipt {
         Receipt::V0(ReceiptV0 {
             predecessor_id: "alice.near".parse().unwrap(),
-            receiver_id: "bob.near".parse().unwrap(),
+            receiver_id: receiver_id.parse().unwrap(),
             receipt_id: CryptoHash::hash_borsh(nonce),
             receipt: ReceiptEnum::Action(ActionReceipt {
                 signer_id: "alice.near".parse().unwrap(),
@@ -1167,6 +1161,56 @@ mod tests {
             bits(&actual),
             bits(&child_only)
         );
+    }
+
+    /// After a split, both children have the delayed receipt queue of the parent.
+    /// A child skips the receipts of its sibling, but accounts for their removal.
+    #[test]
+    fn delayed_receipts_of_sibling_shard_are_skipped() {
+        let layout = v3_layout();
+        let [own_account, sibling_account] = ["dd.near", "cc.near"];
+        let shard_id = layout.account_id_to_shard_id(&own_account.parse().unwrap());
+        let sibling_id = layout.account_id_to_shard_id(&sibling_account.parse().unwrap());
+        for id in [shard_id, sibling_id] {
+            assert_eq!(layout.get_parent_shard_id(id).unwrap(), ShardId::new(5));
+        }
+
+        let shard_uid = ShardUId::from_shard_id_and_layout(shard_id, &layout);
+        let tries = TestTriesBuilder::new().with_shard_layout(layout.clone()).build();
+        let mut state_update = tries.new_trie_update(shard_uid, CryptoHash::default());
+        let mut queue = DelayedReceiptQueue::load(&state_update).unwrap();
+        let mut congestion_info = CongestionInfo::default();
+        let receivers =
+            [sibling_account, own_account, sibling_account, sibling_account, own_account];
+        let receipts = (0..).zip(receivers).map(|(nonce, id)| test_receipt_to(id, nonce));
+        let receipts = receipts.collect_vec();
+        for receipt in &receipts {
+            let config = RuntimeConfig::test();
+            let congestion_gas = compute_receipt_congestion_gas(receipt, &config).unwrap();
+            let congestion_size = compute_receipt_congestion_size(receipt, &config).unwrap();
+            congestion_info.add_delayed_receipt_gas(congestion_gas).unwrap();
+            congestion_info.add_receipt_bytes(congestion_size).unwrap();
+            let metadata = StateStoredReceiptMetadata { congestion_gas, congestion_size };
+            let receipt = StateStoredReceipt::new_borrowed(receipt, metadata);
+            queue.push_back(&mut state_update, &receipt).unwrap();
+        }
+        state_update.commit(StateChangeCause::UpdatedDelayedReceipts);
+
+        let mut delayed_receipts = DelayedReceiptQueueWrapper::new(queue, layout, shard_id);
+        let is_own = delayed_receipts
+            .peek_iter(&state_update)
+            .map(|entry| matches!(entry, IteratedReceipt::ForThisShard(_)))
+            .collect_vec();
+        assert_eq!(is_own, [false, true, false, false, true]);
+
+        let mut popped = vec![];
+        while let Some(receipt) = delayed_receipts.pop(&mut state_update).unwrap() {
+            popped.push(receipt.into_receipt());
+        }
+        assert_eq!(popped, [receipts[1].clone(), receipts[4].clone()]);
+        assert_eq!(delayed_receipts.upper_bound_len(), 0);
+        delayed_receipts.apply_congestion_changes(&mut congestion_info).unwrap();
+        assert_eq!(congestion_info, CongestionInfo::default());
     }
 
     #[test]
