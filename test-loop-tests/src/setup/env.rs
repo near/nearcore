@@ -101,13 +101,13 @@ impl TestLoopEnv {
     /// manager actor of the stopped node but this would not be processed.
     pub fn kill_node(&self, identifier: &str) -> NodeSetupState {
         // Make test_loop ignore all events from this node.
-        self.test_loop.data.denylist().lock().insert(identifier.to_string());
+        self.test_loop.data.denylist().lock().insert(identifier.into());
 
         // Build node_state
         let node_data = self
             .node_datas
             .iter()
-            .find(|data| data.identifier == identifier)
+            .find(|data| *data.identifier == *identifier)
             .expect("Node with identifier not found");
 
         let account_id = node_data.account_id.clone();

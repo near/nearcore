@@ -1,3 +1,4 @@
+use super::identifier::Identifier;
 use super::pending_events_sender::RawPendingEventsSender;
 use super::sender::TestLoopSender;
 use crate::messaging::{Actor, LateBoundSender};
@@ -45,7 +46,7 @@ pub struct TestLoopData {
     // Atomic bool to check if the test loop is shutting down. Used mainly for registering actors.
     shutting_down: Arc<AtomicBool>,
     // Identifiers whose events the test loop ignores, like those of killed nodes.
-    denylist: Arc<Mutex<HashSet<String>>>,
+    denylist: Arc<Mutex<HashSet<Identifier>>>,
 }
 
 impl TestLoopData {
@@ -69,7 +70,7 @@ impl TestLoopData {
 
     /// Shared handle to the denylist. The events of an identifier added to it are ignored from the
     /// next event on.
-    pub fn denylist(&self) -> Arc<Mutex<HashSet<String>>> {
+    pub fn denylist(&self) -> Arc<Mutex<HashSet<Identifier>>> {
         self.denylist.clone()
     }
 

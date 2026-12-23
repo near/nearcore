@@ -1,6 +1,7 @@
 use crate::setup::state::NodeExecutionData;
 use crate::utils::node::TestLoopNode;
 use near_async::test_loop::data::TestLoopData;
+use near_async::test_loop::identifier::Identifier;
 use near_primitives::types::BlockHeight;
 use std::ops::ControlFlow;
 
@@ -11,7 +12,7 @@ pub enum BlockSource {
     SlowestNode,
     /// The node with this identifier. The observer stays with that node: a restarted node gets a
     /// new identifier.
-    Node(String),
+    Node(Identifier),
 }
 
 /// The new block a `BlockObserver` is called for.
@@ -29,11 +30,11 @@ impl<'a> ObservedBlock<'a> {
     }
 
     /// The node with `identifier`.
-    pub fn node(&self, identifier: &str) -> &'a TestLoopNode<'a> {
+    pub fn node(&self, identifier: &Identifier) -> &'a TestLoopNode<'a> {
         &self
             .nodes
             .iter()
-            .find(|node| node.node_data.identifier == identifier)
+            .find(|node| node.node_data.identifier == *identifier)
             .unwrap_or_else(|| panic!("no node with identifier {identifier}"))
     }
 }

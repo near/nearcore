@@ -1,4 +1,5 @@
 use super::data::TestLoopData;
+use super::identifier::Identifier;
 use near_time::Duration;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ impl RawPendingEventsSender {
     }
 
     pub(crate) fn for_identifier(&self, identifier: &str) -> PendingEventsSender {
-        PendingEventsSender { identifier: identifier.to_string(), sender: self.clone() }
+        PendingEventsSender { identifier: identifier.into(), sender: self.clone() }
     }
 }
 
@@ -25,7 +26,7 @@ impl RawPendingEventsSender {
 /// Usually we used the `account_id` of the node as the identifier.
 #[derive(Clone)]
 pub struct PendingEventsSender {
-    identifier: String,
+    identifier: Identifier,
     sender: RawPendingEventsSender,
 }
 
@@ -55,6 +56,6 @@ impl PendingEventsSender {
 pub(crate) struct CallbackEvent {
     pub(crate) callback: TestLoopCallback,
     pub(crate) delay: Duration,
-    pub(crate) identifier: String,
+    pub(crate) identifier: Identifier,
     pub(crate) description: String,
 }

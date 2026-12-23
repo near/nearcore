@@ -61,11 +61,13 @@
 //! then the actual order of execution is B, D, A, E, C.
 pub mod data;
 pub mod futures;
+pub mod identifier;
 pub mod pending_events_sender;
 pub mod sender;
 
 use data::TestLoopData;
 use futures::{TestLoopAsyncComputationSpawner, TestLoopFutureSpawner};
+use identifier::Identifier;
 use near_time::{Clock, Duration, FakeClock};
 use parking_lot::Mutex;
 use pending_events_sender::{CallbackEvent, PendingEventsSender, RawPendingEventsSender};
@@ -173,7 +175,7 @@ struct EventStartLogOutput {
     /// See `EventEndLogOutput::total_events`.
     total_events: usize,
     /// The identifier of the event, usually the node_id.
-    identifier: String,
+    identifier: Identifier,
     /// The Debug representation of the event payload.
     current_event: String,
     /// The current virtual time.

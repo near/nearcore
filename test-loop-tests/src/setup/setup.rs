@@ -323,7 +323,7 @@ pub fn setup_client(
     };
     let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<ShutdownReason>(1);
     let denylist = test_loop.data.denylist();
-    let id = identifier.to_string();
+    let id = identifier.into();
     test_loop.future_spawner(identifier).spawn("ShutdownWatcher", async move {
         let _ = shutdown_rx.recv().await;
         denylist.lock().insert(id);
@@ -610,7 +610,7 @@ pub fn setup_client(
         Arc::new(TestLoopRpcTransport::new(jsonrpc_router));
 
     let node_data = NodeExecutionData {
-        identifier: identifier.to_string(),
+        identifier: identifier.into(),
         account_id,
         peer_id,
         state_snapshot_handle,

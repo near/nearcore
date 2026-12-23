@@ -8,6 +8,7 @@ use assert_matches::assert_matches;
 use borsh::BorshDeserialize;
 use bytesize::ByteSize;
 use itertools::Itertools;
+use near_async::test_loop::identifier::Identifier;
 use near_chain::ChainStoreAccess;
 use near_chain::types::Tip;
 use near_client::Client;
@@ -419,8 +420,8 @@ pub(crate) trait BlockAction: 'static {
 /// Identifiers of the nodes with a role in the test, used to build `BlockNodes` for every call.
 #[derive(Clone)]
 pub(crate) struct NodeRoles {
-    pub(crate) request_node: String,
-    pub(crate) archival_node: Option<String>,
+    pub(crate) request_node: Identifier,
+    pub(crate) archival_node: Option<Identifier>,
 }
 
 /// Registers `action`, called on each new block of `source`.
@@ -435,7 +436,7 @@ pub(crate) fn install_block_action(
             observed: block.observed_node,
             all: block.nodes,
             request: block.node(&roles.request_node),
-            archival: roles.archival_node.as_deref().map(|identifier| block.node(identifier)),
+            archival: roles.archival_node.as_ref().map(|identifier| block.node(identifier)),
         };
         action.on_new_block(&nodes)
     });

@@ -9,6 +9,7 @@ use super::peer_manager_actor::{
 use super::spice_partial_data_faults::SpicePartialDataFaultState;
 use near_async::messaging::{IntoMultiSender, IntoSender, Sender};
 use near_async::test_loop::data::{TestLoopData, TestLoopDataHandle};
+use near_async::test_loop::identifier::Identifier;
 use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::Duration;
 use near_chain::resharding::resharding_actor::ReshardingActor;
@@ -121,7 +122,7 @@ pub struct EndorsementDelay {
 /// We can access each of the individual actors and senders from this state.
 #[derive(Clone)]
 pub struct NodeExecutionData {
-    pub identifier: String,
+    pub identifier: Identifier,
     pub account_id: AccountId,
     pub peer_id: PeerId,
     /// Passed on to the node's restart, which reopens the snapshot from it.

@@ -594,7 +594,7 @@ impl TestLoopBuilder {
     ) -> (TestLoopV2, SharedState) {
         let unreachable_actor_sender =
             self.test_loop.data.register_actor("UnreachableActor", UnreachableActor {}, None);
-        self.test_loop.data.denylist().lock().insert("UnreachableActor".to_string());
+        self.test_loop.data.denylist().lock().insert("UnreachableActor".into());
 
         let upgrade_schedule = self.upgrade_schedule.unwrap_or_else(|| {
             get_protocol_upgrade_schedule_without_env_override(&genesis.config.chain_id)

@@ -137,8 +137,8 @@ fn test_block_observers_follow_restarted_nodes() {
     let num_calls = Rc::new(Cell::new(0));
     {
         let num_calls = num_calls.clone();
-        env.on_each_block(BlockSource::Node("restarted_rpc".to_string()), move |block| {
-            assert_eq!(block.observed_node.node_data.identifier, "restarted_rpc");
+        env.on_each_block(BlockSource::Node("restarted_rpc".into()), move |block| {
+            assert_eq!(block.observed_node.node_data.identifier, "restarted_rpc".into());
             num_calls.set(num_calls.get() + 1);
             ControlFlow::Continue(())
         });
