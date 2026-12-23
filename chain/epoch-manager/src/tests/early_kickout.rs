@@ -2354,3 +2354,178 @@ fn fork_written_rows_reflect_each_branch_blacklist() {
     fx.assert_branch_writes_own_blacklist(fx.genesis, 0, 1, 0);
     fx.assert_branch_writes_own_blacklist(fx.genesis, 0, 2, 1);
 }
+
+// `predict_chunk_producer_info`:
+// - returns the exact committed row at `tip.height() + 1` (even on the transition block where
+//   `tip`'s own blacklist first turns non-empty while `tip.prev_hash`'s row is still plain),
+// - predicts using `tip`'s blacklist for heights further ahead (never returning the blacklisted
+//   producer, even when plain sampling would pick it),
+// - falls back to plain `get_chunk_producer_info` when `tip_hash` is default, missing, or from
+//   a different epoch.
+#[test]
+fn predict_chunk_producer_info_uses_row_at_tip_plus_one_and_blacklist_ahead() {
+    let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
+    let handle = setup_default_epoch_manager(validators, 10_000, 1, 3, 90, 60).into_handle();
+    let count = 1200u64;
+    let h = drive_down_node(&handle, count, 0);
+    let epoch_id = handle.get_epoch_id(&h[1]).unwrap();
+    let layout = handle.get_shard_layout(&epoch_id).unwrap();
+    let shard_id = layout.shard_ids().next().unwrap();
+    let epoch_info = handle.get_epoch_info(&epoch_id).unwrap();
+    let epoch_start = handle.get_epoch_start_height(&h[1]).unwrap();
+
+    // Transition block: `h[in_grace]` has an empty blacklist, while `h[past_grace]` blacklists 0.
+    // Predicting `past_grace + 1` from `h[past_grace]` must return the committed row anchored at
+    // `h[in_grace]`, not a prediction computed from `h[past_grace]`'s blacklist.
+    let past_grace = (epoch_start + EARLY_KICKOUT_EPOCH_GRACE_BLOCKS + 2) as usize;
+    assert!(handle.get_chunk_producer_blacklist(&h[past_grace - 1]).unwrap().is_empty());
+    assert_eq!(
+        handle.get_chunk_producer_blacklist(&h[past_grace]).unwrap(),
+        HashMap::from([(shard_id, HashSet::from([0]))]),
+    );
+    let transition_key = ChunkProductionKey {
+        epoch_id,
+        height_created: past_grace as u64 + 1,
+        shard_id,
+    };
+    let committed_row =
+        handle.get_chunk_producer_info_from_prev_block(&h[past_grace], shard_id).unwrap();
+    assert_eq!(
+        handle.predict_chunk_producer_info(&h[past_grace], &transition_key).unwrap(),
+        committed_row,
+        "height tip+1 must use the committed row anchored at tip.prev_hash"
+    );
+
+    // Late window: `tip` blacklists validator 0.
+    let tip = h[count as usize];
+    let bl = handle.get_chunk_producer_blacklist(&tip).unwrap();
+    let shard_bl = bl.get(&shard_id).unwrap();
+    assert_eq!(shard_bl, &HashSet::from([0]));
+
+    let key_plus_one = ChunkProductionKey { epoch_id, height_created: count + 1, shard_id };
+    assert_eq!(
+        handle.predict_chunk_producer_info(&tip, &key_plus_one).unwrap(),
+        handle.get_chunk_producer_info_from_prev_block(&tip, shard_id).unwrap(),
+    );
+
+    // Further heights (`tip+2..=tip+20`) use the blacklist at `tip`.
+    let mut plain_would_pick_down = false;
+    for offset in 2..=20 {
+        let height_created = count + offset;
+        let key = ChunkProductionKey { epoch_id, height_created, shard_id };
+        let predicted = handle.predict_chunk_producer_info(&tip, &key).unwrap();
+        let expected = epoch_info.get_validator(
+            epoch_info
+                .sample_chunk_producer_excluding(&layout, shard_id, height_created, shard_bl)
+                .unwrap(),
+        );
+        assert_eq!(predicted, expected, "offset +{offset} must match blacklist-aware sampler");
+        assert_ne!(
+            epoch_info.get_validator_id(predicted.account_id()).copied(),
+            Some(0),
+            "offset +{offset} must exclude blacklisted producer"
+        );
+        if epoch_info.sample_chunk_producer(&layout, shard_id, height_created) == Some(0) {
+            plain_would_pick_down = true;
+        }
+    }
+    assert!(
+        plain_would_pick_down,
+        "expected at least one height where plain sampling picks validator 0"
+    );
+
+    // Default or missing tip hash falls back to plain sampling.
+    let plain = handle.get_chunk_producer_info(&key_plus_one).unwrap();
+    assert_eq!(
+        handle.predict_chunk_producer_info(&CryptoHash::default(), &key_plus_one).unwrap(),
+        plain
+    );
+    assert_eq!(
+        handle.predict_chunk_producer_info(&hash(b"missing-tip"), &key_plus_one).unwrap(),
+        plain
+    );
+}
+
+#[test]
+fn predict_chunk_producer_info_falls_back_when_feature_disabled() {
+    let validators = vec![("test0".parse().unwrap(), STAKE), ("test1".parse().unwrap(), STAKE)];
+    let handle = setup_default_epoch_manager_at_version(
+        validators,
+        10_000,
+        1,
+        3,
+        90,
+        60,
+        PV_BEFORE_EARLY_KICKOUT,
+    )
+    .into_handle();
+    let count = 1200u64;
+    let h = drive_targeted_misses(&handle, count, 0);
+    let tip = h[count as usize];
+    let epoch_id = handle.get_epoch_id(&tip).unwrap();
+    let shard_id = handle.get_shard_layout(&epoch_id).unwrap().shard_ids().next().unwrap();
+
+    for offset in [1, 2, 3, 7] {
+        let key = ChunkProductionKey { epoch_id, height_created: count + offset, shard_id };
+        assert_eq!(
+            handle.predict_chunk_producer_info(&tip, &key).unwrap(),
+            handle.get_chunk_producer_info(&key).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn predict_chunk_producer_info_handles_epoch_boundary() {
+    let validators = vec![
+        ("test0".parse().unwrap(), STAKE),
+        ("test1".parse().unwrap(), STAKE),
+        ("test2".parse().unwrap(), STAKE),
+    ];
+    let handle = setup_default_epoch_manager(validators, 1200, 1, 3, 90, 60).into_handle();
+    let h = drive_down_node(&handle, 2500, 0);
+    let boundary_idx = (0..h.len())
+        .rev()
+        .find(|&i| handle.is_next_block_epoch_start(&h[i]).unwrap())
+        .expect("expected an epoch boundary among recorded blocks");
+    let tip = h[boundary_idx];
+    let cur_epoch_id = handle.get_epoch_id(&tip).unwrap();
+    let next_epoch_id = handle.get_epoch_id_from_prev_block(&tip).unwrap();
+    assert_ne!(cur_epoch_id, next_epoch_id);
+    let shard_id = handle.get_shard_layout(&next_epoch_id).unwrap().shard_ids().next().unwrap();
+
+    // Cross-epoch lookup (`next_epoch_id` against old-epoch `tip`) falls back to plain sampling.
+    for offset in [1, 2, 3, 7] {
+        let key = ChunkProductionKey {
+            epoch_id: next_epoch_id,
+            height_created: boundary_idx as u64 + offset,
+            shard_id,
+        };
+        assert_eq!(
+            handle.predict_chunk_producer_info(&tip, &key).unwrap(),
+            handle.get_chunk_producer_info(&key).unwrap(),
+        );
+    }
+
+    // Same-epoch lookup at `tip.height() + 1` on a boundary tip must NOT read
+    // `get_chunk_producer_info_from_prev_block` (which resolves for `next_epoch_id`).
+    let cur_key = ChunkProductionKey {
+        epoch_id: cur_epoch_id,
+        height_created: boundary_idx as u64 + 1,
+        shard_id,
+    };
+    let cur_bl = handle.get_chunk_producer_blacklist(&tip).unwrap();
+    let cur_epoch_info = handle.get_epoch_info(&cur_epoch_id).unwrap();
+    let cur_layout = handle.get_shard_layout(&cur_epoch_id).unwrap();
+    let empty = HashSet::new();
+    let expected_cur = cur_epoch_info.get_validator(
+        cur_epoch_info
+            .sample_chunk_producer_excluding(
+                &cur_layout,
+                shard_id,
+                cur_key.height_created,
+                cur_bl.get(&shard_id).unwrap_or(&empty),
+            )
+            .unwrap(),
+    );
+    assert_eq!(handle.predict_chunk_producer_info(&tip, &cur_key).unwrap(), expected_cur);
+}

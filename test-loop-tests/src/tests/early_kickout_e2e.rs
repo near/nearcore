@@ -33,6 +33,7 @@
 //! not affect.
 
 use crate::setup::builder::TestLoopBuilder;
+use crate::setup::network_rules::NetworkRequestsMatcher;
 use crate::tests::early_kickout_probe::walk_anchor_rows;
 use crate::tests::early_kickout_probe::{
     assert_blacklist_read_everywhere, assert_walk_window, probe_block_region,
@@ -57,12 +58,16 @@ use near_chain_configs::test_genesis::{TestEpochConfigBuilder, ValidatorsSpec};
 use near_client::NetworkAdversarialMessage;
 use near_client::client_actor::AdvProduceChunksMode;
 use near_epoch_manager::{EarlyKickoutThresholds, EpochManagerAdapter};
+use near_network::client::ProcessTxResponse;
+use near_network::types::NetworkRequests;
 use near_o11y::testonly::init_test_logger;
 use near_primitives::epoch_info::EpochInfo;
 use near_primitives::epoch_manager::EpochConfigStore;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardLayout;
-use near_primitives::test_utils::create_test_signer;
+use near_primitives::stateless_validation::ChunkProductionKey;
+use near_primitives::test_utils::{create_test_signer, create_user_test_signer};
+use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::validator_stake::ValidatorStake;
 use near_primitives::types::{
     AccountId, AccountInfo, Balance, BlockHeight, EpochId, ShardId, ValidatorId,
@@ -71,6 +76,7 @@ use near_primitives::types::{
 use near_primitives::utils::get_block_shard_id;
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::DBCol;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1437,5 +1443,214 @@ fn slow_test_early_kickout_across_resharding() {
         sibling_blocks >= 2,
         "sibling child shard {sibling_child} must produce chunks at different heights in \
          the liveness window, got {sibling_blocks}"
+    );
+}
+
+/// Transaction forwarding (`forward_tx`) and `active_validator` must exclude a
+/// chunk producer that has been blacklisted by `EarlyKickout`.
+#[test]
+fn test_tx_forwarding_excludes_blacklisted_producer() {
+    init_test_logger();
+
+    let epoch_length = 200;
+    let validators_spec = create_validators_spec(4, 0);
+    let clients = validators_spec_clients(&validators_spec);
+    let user_accounts = make_accounts(10);
+    let genesis = TestLoopBuilder::new_genesis_builder()
+        .epoch_length(epoch_length)
+        .shard_layout(ShardLayout::multi_shard(2, 1))
+        .validators_spec(validators_spec)
+        .add_user_accounts(&user_accounts, Balance::from_near(10_000))
+        .build();
+    let epoch_config_store = TestEpochConfigBuilder::from_genesis(&genesis)
+        .kickouts_standard_80_percent()
+        .build_store_for_genesis_protocol_version();
+    let mut env = TestLoopBuilder::new()
+        .early_kickout_thresholds(EarlyKickoutThresholds {
+            min_misses: TEST_MIN_MISSES,
+            epoch_grace_blocks: TEST_EPOCH_GRACE_BLOCKS,
+        })
+        .genesis(genesis)
+        .epoch_config_store(epoch_config_store)
+        .clients(clients)
+        .enable_rpc()
+        .build();
+
+    let epoch_manager = env.node(0).client().epoch_manager.clone();
+    let target_account = {
+        let head = env.node(0).head();
+        pick_target_with_replacement(&epoch_manager, &head.epoch_id)
+    };
+    let target_idx =
+        env.node_datas.iter().position(|data| data.account_id == target_account).unwrap();
+    let rpc_idx = env.rpc_data_idx();
+
+    env.runner_for_account(&target_account).send_adversarial_message(
+        NetworkAdversarialMessage::AdvProduceChunks(AdvProduceChunksMode::StopProduce),
+    );
+    run_until_target_blacklisted(&mut env.node_runner(rpc_idx), &epoch_manager, &target_account, None);
+
+    let head = env.rpc_node().head();
+    let epoch_id = head.epoch_id;
+    let epoch_info = epoch_manager.get_epoch_info(&epoch_id).unwrap();
+    let shard_layout = epoch_manager.get_shard_layout(&epoch_id).unwrap();
+    let target_id = *epoch_info.get_validator_id(&target_account).unwrap();
+    let target_shard = shard_layout
+        .shard_ids()
+        .find(|&shard_id| {
+            let index = shard_layout.get_shard_index(shard_id).unwrap();
+            epoch_info.chunk_producers_settlement()[index].contains(&target_id)
+        })
+        .unwrap();
+    let shard_producers: HashSet<AccountId> = epoch_manager
+        .get_epoch_chunk_producers_for_shard(&epoch_id, target_shard)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let sender = user_accounts
+        .iter()
+        .find(|acc| shard_layout.account_id_to_shard_id(acc) == target_shard)
+        .expect("need a funded account on target_shard")
+        .clone();
+
+    // Advance until both RPC's header_head and target's head blacklist `target_id` and at least
+    // one routing horizon height would plainly select `target_id` (non-vacuity).
+    let em_wait = epoch_manager.clone();
+    let ep_info_wait = epoch_info.clone();
+    let layout_wait = shard_layout.clone();
+    env.node_runner(rpc_idx).run_until(
+        move |node| {
+            let header_head = node.client().chain.header_head().unwrap();
+            let bl = em_wait.get_chunk_producer_blacklist(&header_head.last_block_hash);
+            if !bl
+                .ok()
+                .and_then(|m| m.get(&target_shard).map(|s| s.contains(&target_id)))
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            [1u64, 2, 3, 7].iter().any(|offset| {
+                ep_info_wait.sample_chunk_producer(
+                    &layout_wait,
+                    target_shard,
+                    header_head.height + offset,
+                ) == Some(target_id)
+            })
+        },
+        Duration::seconds(60),
+    );
+    // 1. `forward_tx` on the RPC node must exclude the blacklisted producer.
+    let rpc_forwarded = Arc::new(Mutex::new(Vec::new()));
+    let rpc_forwarded_clone = rpc_forwarded.clone();
+    env.node_network(rpc_idx).observe_messages(
+        NetworkRequestsMatcher::new(|request| matches!(request, NetworkRequests::ForwardTx(..))),
+        move |request| {
+            if let NetworkRequests::ForwardTx(account, tx) = request {
+                rpc_forwarded_clone.lock().push((account.clone(), tx.get_hash()));
+            }
+        },
+    );
+    let rpc_header_head = env.rpc_node().client().chain.header_head().unwrap();
+    let mut expected_rpc_targets = HashSet::new();
+    for offset in [1u64, 2, 3, 7] {
+        let predicted = epoch_manager
+            .predict_chunk_producer_info(
+                &rpc_header_head.last_block_hash,
+                &ChunkProductionKey {
+                    epoch_id,
+                    height_created: rpc_header_head.height + offset,
+                    shard_id: target_shard,
+                },
+            )
+            .unwrap()
+            .take_account_id();
+        expected_rpc_targets.insert(predicted);
+    }
+    assert!(!expected_rpc_targets.contains(&target_account));
+
+    let tx1 = SignedTransaction::send_money(
+        1,
+        sender.clone(),
+        sender.clone(),
+        &create_user_test_signer(&sender),
+        Balance::from_near(1),
+        rpc_header_head.last_block_hash,
+    );
+    let resp1 = env.rpc_node().process_tx(tx1.clone(), false);
+    assert_eq!(resp1, ProcessTxResponse::RequestRouted);
+    env.rpc_runner().run_for_number_of_blocks(1);
+    let observed_rpc_targets: HashSet<AccountId> = rpc_forwarded
+        .lock()
+        .iter()
+        .filter(|(_, h)| *h == tx1.get_hash())
+        .map(|(acc, _)| acc.clone())
+        .collect();
+    assert!(!observed_rpc_targets.is_empty(), "RPC node must forward tx1");
+    assert!(
+        !observed_rpc_targets.contains(&target_account),
+        "RPC node forwarded tx1 to blacklisted producer {target_account}"
+    );
+    assert_eq!(observed_rpc_targets, expected_rpc_targets);
+    assert!(observed_rpc_targets.iter().all(|acc| shard_producers.contains(acc)));
+
+    // 2. `active_validator` on the online blacklisted producer must return false, so a direct
+    // RPC transaction is forwarded away instead of returning `ValidTx`.
+    let em_wait = epoch_manager.clone();
+    let ep_info_wait = epoch_info.clone();
+    let layout_wait = shard_layout.clone();
+    env.node_runner(target_idx).run_until(
+        move |node| {
+            let head = node.head();
+            let bl = em_wait.get_chunk_producer_blacklist(&head.last_block_hash);
+            if !bl
+                .ok()
+                .and_then(|m| m.get(&target_shard).map(|s| s.contains(&target_id)))
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            (1u64..=4).any(|offset| {
+                ep_info_wait.sample_chunk_producer(&layout_wait, target_shard, head.height + offset)
+                    == Some(target_id)
+            })
+        },
+        Duration::seconds(60),
+    );
+    let target_forwarded = Arc::new(Mutex::new(Vec::new()));
+    let target_forwarded_clone = target_forwarded.clone();
+    env.node_network(target_idx).observe_messages(
+        NetworkRequestsMatcher::new(|request| matches!(request, NetworkRequests::ForwardTx(..))),
+        move |request| {
+            if let NetworkRequests::ForwardTx(account, tx) = request {
+                target_forwarded_clone.lock().push((account.clone(), tx.get_hash()));
+            }
+        },
+    );
+    let target_head = env.node(target_idx).head();
+    let tx2 = SignedTransaction::send_money(
+        2,
+        sender.clone(),
+        sender.clone(),
+        &create_user_test_signer(&sender),
+        Balance::from_near(1),
+        target_head.last_block_hash,
+    );
+    let resp2 = env.node(target_idx).process_tx(tx2.clone(), false);
+    assert_eq!(
+        resp2,
+        ProcessTxResponse::RequestRouted,
+        "blacklisted validator must forward direct RPC tx instead of keeping it as active"
+    );
+    env.node_runner(target_idx).run_for_number_of_blocks(1);
+    let observed_target_targets: HashSet<AccountId> = target_forwarded
+        .lock()
+        .iter()
+        .filter(|(_, h)| *h == tx2.get_hash())
+        .map(|(acc, _)| acc.clone())
+        .collect();
+    assert!(!observed_target_targets.is_empty(), "blacklisted validator must forward tx2");
+    assert!(
+        !observed_target_targets.contains(&target_account),
+        "blacklisted validator must not forward tx2 to itself"
     );
 }
