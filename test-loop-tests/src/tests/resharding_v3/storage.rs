@@ -1,7 +1,7 @@
 use super::{
     AllChunksIncludedCheck, ChainStateDebugPrint, INCREASED_EPOCH_LENGTH,
     INCREASED_TESTLOOP_NUM_EPOCHS_TO_WAIT, InitialShardChecks, TestReshardingParametersBuilder,
-    TrieSanityChecks, account_in_right_child, get_base_shard_layout,
+    account_in_right_child, get_base_shard_layout,
 };
 use crate::utils::resharding::{
     AccountDeletedAfterSplit, StorageOperationsTraffic, gas_key_signer_for_account,
@@ -18,8 +18,6 @@ use near_primitives::types::{AccountId, Nonce};
 fn slow_test_resharding_v3_storage_operations() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let sender_account: AccountId = "account1".parse().unwrap();
     let contract_in_parent: AccountId = "account4".parse().unwrap();
@@ -29,6 +27,7 @@ fn slow_test_resharding_v3_storage_operations() {
         .delay_flat_state_resharding(2)
         .epoch_length(13)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_parent),
@@ -55,8 +54,6 @@ fn slow_test_resharding_v3_storage_operations() {
 fn slow_test_resharding_v3_gas_key() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let left_account: AccountId = "account4".parse().unwrap();
     let right_account: AccountId = "account7".parse().unwrap();
@@ -68,6 +65,7 @@ fn slow_test_resharding_v3_gas_key() {
         .gas_key_account(&left_account, &left_nonces)
         .gas_key_account(&right_account, &right_nonces)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -127,14 +125,12 @@ fn slow_test_resharding_v3_gas_key() {
 fn slow_test_resharding_v3_load_memtrie() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks =
-        TrieSanityChecks::new(expected_num_shards).without_memtries_for_tracked_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .load_memtries_for_tracked_shards(false)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -161,14 +157,13 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
     // So we extend the epoch length a bit in this case.
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .delay_flat_state_resharding(2)
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -191,8 +186,6 @@ fn slow_test_resharding_v3_slower_post_processing_tasks() {
 fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -201,6 +194,7 @@ fn slow_test_resharding_v3_shard_shuffling_slower_post_processing_tasks() {
         .delay_flat_state_resharding(2)
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)

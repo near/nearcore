@@ -1,7 +1,6 @@
 use super::{
     ChainStateDebugPrint, INCREASED_EPOCH_LENGTH, InitialShardChecks, TWO_RESHARDINGS_EPOCH_LENGTH,
-    TestReshardingParametersBuilder, TrieSanityChecks, account_in_right_child,
-    get_base_shard_layout,
+    TestReshardingParametersBuilder, account_in_right_child, get_base_shard_layout,
 };
 use crate::utils::resharding::AccountDeletedAfterSplit;
 use near_client::client_actor::AdvProduceBlockHeightSelection;
@@ -13,11 +12,10 @@ use std::collections::HashMap;
 fn slow_test_resharding_v3() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -41,14 +39,13 @@ fn slow_test_resharding_v3_two_independent_splits() {
     init_test_logger();
     let second_resharding_boundary_account = "account2".parse().unwrap();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 2;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
 
     // TODO(resharding) Adjust the deleted account check to work with two reshardings.
     let mut test = TestReshardingParametersBuilder::default()
         .second_resharding_boundary_account(Some(second_resharding_boundary_account))
         .epoch_length(TWO_RESHARDINGS_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
     test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
     test.on_each_slowest_node_block(ChainStateDebugPrint::new());
     test.on_each_slowest_node_block(trie_sanity_checks.block_action());
@@ -65,14 +62,13 @@ fn slow_test_resharding_v3_two_independent_splits() {
 fn slow_test_resharding_v3_drop_chunks_before() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .chunk_ranges_to_drop(HashMap::from([(1, -2..0)]))
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -95,13 +91,12 @@ fn slow_test_resharding_v3_drop_chunks_before() {
 fn slow_test_resharding_v3_drop_chunks_after() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .chunk_ranges_to_drop(HashMap::from([(2, 0..2)]))
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -124,14 +119,13 @@ fn slow_test_resharding_v3_drop_chunks_after() {
 fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .chunk_ranges_to_drop(HashMap::from([(0, -2..2)]))
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -154,14 +148,13 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
 fn slow_test_resharding_v3_drop_chunks_all() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
         .chunk_ranges_to_drop(HashMap::from([(0, -1..2), (1, -3..0), (2, 0..3), (3, 0..1)]))
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -184,8 +177,6 @@ fn slow_test_resharding_v3_drop_chunks_all() {
 fn slow_test_resharding_v3_resharding_block_in_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -195,6 +186,7 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
         .num_rpcs(0)
         .num_archivals(0)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -234,8 +226,6 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -245,6 +235,7 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
         .num_rpcs(0)
         .num_archivals(0)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
@@ -285,8 +276,6 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -296,6 +285,7 @@ fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
         .num_rpcs(0)
         .num_archivals(0)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)

@@ -616,15 +616,6 @@ struct TrieSanityChecks {
 }
 
 impl TrieSanityChecks {
-    fn new(expected_num_shards: NumShards) -> Self {
-        Self { check: Rc::new(RefCell::new(TrieSanityCheck::new(true))), expected_num_shards }
-    }
-
-    /// For tests that run without memtries for the shards a node tracks.
-    fn without_memtries_for_tracked_shards(self) -> Self {
-        Self { check: Rc::new(RefCell::new(TrieSanityCheck::new(false))), ..self }
-    }
-
     /// The action to register on the slowest node's blocks: it compares the memtrie, the disk trie
     /// and flat storage of each node, for the shards it tracks.
     fn block_action(&self) -> Self {
@@ -850,6 +841,7 @@ struct ReshardingTest {
     /// The nodes the per-block actions see as the request and archival nodes.
     roles: NodeRoles,
     progress: Rc<RefCell<ReshardingProgress>>,
+    load_memtries_for_tracked_shards: bool,
     num_epochs_to_wait: u64,
     epoch_length: BlockHeightDelta,
 }
@@ -998,6 +990,7 @@ impl TestReshardingParametersBuilder {
             request_node_account_id: client_account_id,
             roles,
             progress,
+            load_memtries_for_tracked_shards: params.load_memtries_for_tracked_shards,
             num_epochs_to_wait: params.num_epochs_to_wait,
             epoch_length: params.epoch_length,
         }
@@ -1016,6 +1009,16 @@ impl ReshardingTest {
     fn on_each_slowest_node_block(&self, action: impl BlockAction) {
         let source = BlockSource::SlowestNode;
         install_block_action(&self.env, source, self.roles.clone(), Box::new(action));
+    }
+
+    /// The trie sanity check, for this test's memtrie setting and final number of shards.
+    fn trie_sanity_checks(&self) -> TrieSanityChecks {
+        TrieSanityChecks {
+            check: Rc::new(RefCell::new(TrieSanityCheck::new(
+                self.load_memtries_for_tracked_shards,
+            ))),
+            expected_num_shards: self.progress.borrow().expected_num_shards,
+        }
     }
 
     /// Tracks the split for the `run_until_*` helpers. Every test adds it on the slowest node.

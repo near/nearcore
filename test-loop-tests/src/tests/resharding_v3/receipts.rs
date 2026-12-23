@@ -1,8 +1,7 @@
 use super::{
     ChainStateDebugPrint, DEFAULT_EPOCH_LENGTH, GC_NUM_EPOCHS_TO_KEEP, GLOBAL_CONTRACT_DEPLOY_WAIT,
     INCREASED_EPOCH_LENGTH, InitialShardChecks, NEW_BOUNDARY_ACCOUNT, ReshardingTest,
-    TestReshardingParametersBuilder, TrieSanityChecks, account_in_right_child,
-    get_base_shard_layout,
+    TestReshardingParametersBuilder, account_in_right_child, get_base_shard_layout,
 };
 use crate::utils::node::TestLoopNode;
 use crate::utils::resharding::{
@@ -121,14 +120,13 @@ fn check_promise_yield_receipts_exist_in_memtrie(
 fn slow_test_resharding_v3_delayed_receipts_left_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let account: AccountId = "account4".parse().unwrap();
     let burn_gas_traffic =
         BurnGasTraffic::new(vec![account.clone()], vec![account.clone()], Gas::from_teragas(275));
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
@@ -182,8 +180,6 @@ fn test_resharding_v3_global_contract_base(
 ) {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let global_contract_deployer: AccountId = "account4".parse().unwrap();
     let caller_accounts: Vec<AccountId> =
@@ -201,6 +197,7 @@ fn test_resharding_v3_global_contract_base(
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     // The global contract has to be deployed before the account that uses it sends its first call.
     test.wait_for_setup_transactions_for(
@@ -237,8 +234,6 @@ fn test_resharding_v3_global_contract_base(
 fn slow_test_resharding_v3_delayed_receipts_right_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let account: AccountId = "account6".parse().unwrap();
     let burn_gas_traffic =
@@ -247,6 +242,7 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account),
@@ -279,8 +275,6 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
 fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let receiver_account: AccountId = "account0".parse().unwrap();
     let account_in_parent: AccountId = "account4".parse().unwrap();
@@ -296,6 +290,7 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
         .limit_outgoing_gas(true)
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
@@ -329,8 +324,6 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
 fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let account_in_left_child: AccountId = "account4".parse().unwrap();
     let account_in_right_child: AccountId = "account6".parse().unwrap();
@@ -342,6 +335,7 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
     );
 
     let mut test = TestReshardingParametersBuilder::default().limit_outgoing_gas(true).build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&account_in_left_child),
@@ -389,8 +383,6 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
 fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -399,6 +391,7 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     let num_heights_sending_receipts = 3;
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
@@ -464,8 +457,6 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
 fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let receiver_account: AccountId = "account4".parse().unwrap();
     let account_1_in_stable_shard: AccountId = "account1".parse().unwrap();
@@ -477,6 +468,7 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
     );
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
@@ -506,8 +498,6 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
 fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let receiver_account: AccountId = "account0".parse().unwrap();
     let account_in_left_child: AccountId = "account4".parse().unwrap();
@@ -521,6 +511,7 @@ fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
     let mut test = TestReshardingParametersBuilder::default()
         .epoch_length(INCREASED_EPOCH_LENGTH)
         .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&receiver_account),
@@ -759,14 +750,13 @@ fn encode_base64(bytes: &[u8]) -> String {
 fn slow_test_resharding_v3_yield_resume() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
     let contracts = [&contract_in_left_child, &contract_in_right_child];
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
@@ -815,14 +805,13 @@ fn slow_test_resharding_v3_yield_resume() {
 fn slow_test_resharding_v3_yield_resume_with_id() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
     let contracts = [&contract_in_left_child, &contract_in_right_child];
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_latest_protocol_test_contract(&contract_in_left_child),
@@ -889,8 +878,6 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
 fn slow_test_resharding_v3_yield_timeout() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -898,6 +885,7 @@ fn slow_test_resharding_v3_yield_timeout() {
 
     let mut test =
         TestReshardingParametersBuilder::default().short_yield_timeout(true).build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
@@ -940,8 +928,6 @@ fn slow_test_resharding_v3_yield_timeout() {
 fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -951,6 +937,7 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
     );
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
@@ -1012,8 +999,6 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
 fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
-    let expected_num_shards = initial_num_shards + 1;
-    let trie_sanity_checks = TrieSanityChecks::new(expected_num_shards);
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
     let contract_in_left_child: AccountId = "account4".parse().unwrap();
     let contract_in_right_child: AccountId = NEW_BOUNDARY_ACCOUNT.parse().unwrap();
@@ -1025,6 +1010,7 @@ fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
     let gas_to_burn_per_call = Gas::from_teragas(275);
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
 
     test.wait_for_setup_transactions(&[
         test.submit_deploy_test_contract(&contract_in_left_child),
