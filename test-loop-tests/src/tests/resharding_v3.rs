@@ -1042,15 +1042,7 @@ impl ReshardingTest {
     /// Runs until the request node's head is the last block of the old shard layout, and returns
     /// its height.
     fn run_until_resharding_block(&mut self) -> BlockHeight {
-        let timeout = self.timeout();
-        let request_node_index = self.request_node_index;
-        self.env.node_runner(request_node_index).run_until(
-            |node| {
-                next_block_has_new_shard_layout(node.client().epoch_manager.as_ref(), &node.head())
-            },
-            timeout,
-        );
-        self.request_node().head().height
+        self.run_until_resharding_block_on_node(self.request_node_index)
     }
 
     fn node(&self, node_index: usize) -> TestLoopNode<'_> {
