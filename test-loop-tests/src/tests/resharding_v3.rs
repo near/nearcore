@@ -721,8 +721,6 @@ struct ReshardingProgress {
     first_split_epoch_height: Option<EpochHeight>,
     /// Last block of the old layout of the final split, from the first sample that showed it.
     final_split_resharding_block_hash: Option<CryptoHash>,
-    /// Height of the last sample where no node mapped a tracked child to the parent.
-    height_without_mapped_children: Option<BlockHeight>,
     /// Set at the sample where no tracked child maps to the parent and the epoch height passed
     /// `num_epochs_to_wait`.
     completed: bool,
@@ -814,12 +812,11 @@ impl ReshardingProgress {
     }
 
     /// Asserts that every node can read the parent shard state through the children it tracks, and
-    /// records whether any tracked child still maps to the parent at this sample.
+    /// marks the test complete once no tracked child maps to the parent and enough epochs passed.
     fn check_parent_mapping(&mut self, nodes: &BlockNodes<'_>) {
         let Some(resharding_block_hash) = self.final_split_resharding_block_hash else {
             return;
         };
-        let tip = nodes.tip();
         let mut all_mappings_removed = true;
         for node in nodes.all {
             let client = node.client();
@@ -832,7 +829,6 @@ impl ReshardingProgress {
                 all_mappings_removed = false;
             }
         }
-        self.height_without_mapped_children = all_mappings_removed.then_some(tip.height);
         if !all_mappings_removed {
             return;
         }
@@ -986,7 +982,6 @@ impl TestReshardingParametersBuilder {
             has_second_split: params.second_resharding_boundary_account.is_some(),
             first_split_epoch_height: None,
             final_split_resharding_block_hash: None,
-            height_without_mapped_children: None,
             completed: false,
         }));
 
