@@ -21,7 +21,8 @@ const INTERVAL: Duration = Duration::milliseconds(250);
 /// is still syncing are expected (e.g. epoch data not yet available after a
 /// restart, see #15867) and do not count against this budget. In
 /// `StreamWhileSyncing` mode the node is ~always syncing, so every failure is
-/// counted - otherwise the budget would never be enforced.
+/// counted - otherwise the budget would never be enforced. A non-retriable
+/// failure (see `FailedToFetchData::is_retriable`) ends the retries at once.
 const MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS: u32 = 10;
 const LAST_SYNCED_BLOCK_HEIGHT_KEY: &[u8] = b"last_synced_block_height";
 
@@ -139,23 +140,25 @@ pub async fn start(
                     streamer_message
                 }
                 Err(err) => {
-                    // When waiting for full sync, a build failure while the node
-                    // is not yet ready is expected (e.g. epoch data not available
-                    // after a restart, see #15867): retry the same height forever
-                    // without counting it against the budget. When streaming while
-                    // syncing the node is ~always "syncing", so that gate would
-                    // make the budget unreachable; there we count every failure so
-                    // a genuinely stuck height eventually surfaces.
-                    let transient_while_syncing = matches!(
-                        indexer_config.await_for_node_synced,
-                        AwaitForNodeSyncedEnum::WaitForFullSync
-                    ) && !node_is_ready(&client).await;
-                    if transient_while_syncing {
-                        build_streamer_message_attempts = 0;
-                        tracing::warn!(target: INDEXER, ?block_height, ?err, "failed to build streamer message while the node is syncing, retrying the same height");
-                    } else {
-                        build_streamer_message_attempts += 1;
-                        if build_streamer_message_attempts >= MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS {
+                    // Only ask the node whether it is ready when waiting for full
+                    // sync; see `build_failure_action` for how the answer is used.
+                    let node_ready = match indexer_config.await_for_node_synced {
+                        AwaitForNodeSyncedEnum::WaitForFullSync => node_is_ready(&client).await,
+                        AwaitForNodeSyncedEnum::StreamWhileSyncing => true,
+                    };
+                    match build_failure_action(
+                        &err,
+                        &indexer_config.await_for_node_synced,
+                        node_ready,
+                        build_streamer_message_attempts,
+                    ) {
+                        BuildFailureAction::WaitForSync => {
+                            build_streamer_message_attempts = 0;
+                            tracing::warn!(target: INDEXER, ?block_height, ?err, "failed to build streamer message while the node is syncing, retrying the same height");
+                        }
+                        BuildFailureAction::Retry => build_streamer_message_attempts += 1,
+                        BuildFailureAction::GiveUp => {
+                            build_streamer_message_attempts += 1;
                             // Failed to build the block
                             if indexer_config.skip_broken_blocks {
                                 build_streamer_message_attempts = 0;
@@ -170,7 +173,7 @@ pub async fn start(
                                 break;
                             }
                             panic!(
-                                "failed to build streamer message at height {block_height} after {MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS} attempts: {err:?}"
+                                "failed to build streamer message at height {block_height} after {build_streamer_message_attempts} attempts: {err:?}"
                             )
                         }
                     }
@@ -197,6 +200,47 @@ pub async fn start(
             metrics::NUM_STREAMER_MESSAGES_SENT.inc();
             record_synced_block_height(&db, &mut last_synced_block_height, block_height);
         }
+    }
+}
+
+/// What the streamer does after failing to build a streamer message.
+#[derive(Debug, PartialEq, Eq)]
+enum BuildFailureAction {
+    /// Retry the same height without counting the failure: the node is still
+    /// syncing, so the data may simply not be there yet.
+    WaitForSync,
+    /// Retry the same height, counting the failure against the budget.
+    Retry,
+    /// Stop retrying the height: skip it or panic.
+    GiveUp,
+}
+
+/// Decides how to react to a failed build. `attempts` is the number of failures
+/// already counted for this height.
+///
+/// When waiting for full sync, a retriable failure while the node is not yet
+/// ready is expected (e.g. epoch data not available after a restart, see
+/// #15867): retry the same height forever without counting it against the
+/// budget. When streaming while syncing the node is ~always "syncing", so that
+/// gate would make the budget unreachable; there every failure is counted so a
+/// genuinely stuck height eventually surfaces. A non-retriable failure is never
+/// transient: retrying the same height cannot help, so give up at once.
+fn build_failure_action(
+    err: &FailedToFetchData,
+    await_for_node_synced: &AwaitForNodeSyncedEnum,
+    node_ready: bool,
+    attempts: u32,
+) -> BuildFailureAction {
+    if !err.is_retriable() {
+        return BuildFailureAction::GiveUp;
+    }
+    if matches!(await_for_node_synced, AwaitForNodeSyncedEnum::WaitForFullSync) && !node_ready {
+        return BuildFailureAction::WaitForSync;
+    }
+    if attempts + 1 >= MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS {
+        BuildFailureAction::GiveUp
+    } else {
+        BuildFailureAction::Retry
     }
 }
 
@@ -231,5 +275,67 @@ fn get_start_syncing_block_height(
         }
         crate::SyncModeEnum::LatestSynced => latest_block_height,
         crate::SyncModeEnum::BlockHeight(height) => height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds the same failure into `build_failure_action` the way the streamer
+    /// loop does and returns how many builds were tried before giving up, or
+    /// `None` if it never gives up within a generous bound.
+    fn builds_until_give_up(
+        err: &FailedToFetchData,
+        await_for_node_synced: &AwaitForNodeSyncedEnum,
+        node_ready: bool,
+    ) -> Option<u32> {
+        let mut attempts = 0;
+        for builds in 1..=100 {
+            match build_failure_action(err, await_for_node_synced, node_ready, attempts) {
+                BuildFailureAction::WaitForSync => attempts = 0,
+                BuildFailureAction::Retry => attempts += 1,
+                BuildFailureAction::GiveUp => return Some(builds),
+            }
+        }
+        None
+    }
+
+    fn retriable() -> FailedToFetchData {
+        FailedToFetchData::Retriable("busy".to_string())
+    }
+
+    fn non_retriable() -> FailedToFetchData {
+        FailedToFetchData::NonRetriable("gone".to_string())
+    }
+
+    #[test]
+    fn non_retriable_gives_up_after_one_build() {
+        let stream = AwaitForNodeSyncedEnum::StreamWhileSyncing;
+        assert_eq!(builds_until_give_up(&non_retriable(), &stream, true), Some(1));
+    }
+
+    #[test]
+    fn retriable_retries_up_to_the_limit() {
+        let stream = AwaitForNodeSyncedEnum::StreamWhileSyncing;
+        let full_sync = AwaitForNodeSyncedEnum::WaitForFullSync;
+        let limit = Some(MAX_BUILD_STREAMER_MESSAGE_ATTEMPTS);
+        assert_eq!(builds_until_give_up(&retriable(), &stream, true), limit);
+        // Streaming while syncing counts every failure, even if the node is not ready.
+        assert_eq!(builds_until_give_up(&retriable(), &stream, false), limit);
+        assert_eq!(builds_until_give_up(&retriable(), &full_sync, true), limit);
+    }
+
+    #[test]
+    fn wait_for_full_sync_retries_retriable_while_syncing() {
+        let full_sync = AwaitForNodeSyncedEnum::WaitForFullSync;
+        assert_eq!(builds_until_give_up(&retriable(), &full_sync, false), None);
+    }
+
+    #[test]
+    fn wait_for_full_sync_does_not_delay_non_retriable() {
+        let full_sync = AwaitForNodeSyncedEnum::WaitForFullSync;
+        assert_eq!(builds_until_give_up(&non_retriable(), &full_sync, false), Some(1));
+        assert_eq!(builds_until_give_up(&non_retriable(), &full_sync, true), Some(1));
     }
 }
