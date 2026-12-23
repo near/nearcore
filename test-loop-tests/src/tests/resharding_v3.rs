@@ -558,12 +558,6 @@ struct InitialShardChecks {
     initial_num_shards: NumShards,
 }
 
-impl InitialShardChecks {
-    fn new(initial_num_shards: NumShards) -> Self {
-        Self { initial_num_shards }
-    }
-}
-
 impl BlockAction for InitialShardChecks {
     fn on_new_block(&mut self, nodes: &BlockNodes<'_>) -> ControlFlow<()> {
         let tip = nodes.tip();
@@ -576,12 +570,6 @@ impl BlockAction for InitialShardChecks {
 }
 
 struct ChainStateDebugPrint;
-
-impl ChainStateDebugPrint {
-    fn new() -> Self {
-        Self
-    }
-}
 
 impl BlockAction for ChainStateDebugPrint {
     fn on_new_block(&mut self, nodes: &BlockNodes<'_>) -> ControlFlow<()> {
@@ -616,12 +604,6 @@ struct TrieSanityChecks {
 }
 
 impl TrieSanityChecks {
-    /// The action to register on the slowest node's blocks: it compares the memtrie, the disk trie
-    /// and flat storage of each node, for the shards it tracks.
-    fn block_action(&self) -> Self {
-        self.clone()
-    }
-
     /// Asserts that every tracked shard of every node was checked in every epoch.
     fn assert_all_epochs_checked(&self, node: &TestLoopNode<'_>) {
         self.check.borrow().check_epochs(node.client());
@@ -1021,15 +1003,15 @@ impl ReshardingTest {
         }
     }
 
-    /// Tracks the split for the `run_until_*` helpers. Every test adds it on the slowest node.
-    fn split_tracking(&self) -> SplitTracking {
-        SplitTracking { progress: self.progress.clone() }
-    }
-
-    /// Checks the parent mapping and marks the test complete. Every test adds it on the slowest
-    /// node.
-    fn parent_mapping_check(&self) -> ParentMappingCheck {
-        ParentMappingCheck { progress: self.progress.clone() }
+    /// Adds the checks that every test runs on the slowest node's blocks. The `run_until_*` helpers
+    /// rely on them to follow the split and to complete the test.
+    fn add_default_checks(&self, trie_sanity_checks: &TrieSanityChecks) {
+        let initial_num_shards = self.progress.borrow().initial_num_shards;
+        self.on_each_slowest_node_block(InitialShardChecks { initial_num_shards });
+        self.on_each_slowest_node_block(ChainStateDebugPrint);
+        self.on_each_slowest_node_block(trie_sanity_checks.clone());
+        self.on_each_slowest_node_block(SplitTracking { progress: self.progress.clone() });
+        self.on_each_slowest_node_block(ParentMappingCheck { progress: self.progress.clone() });
     }
 
     /// Node that sends transactions and answers queries.

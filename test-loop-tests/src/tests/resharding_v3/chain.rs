@@ -1,6 +1,6 @@
 use super::{
-    ChainStateDebugPrint, INCREASED_EPOCH_LENGTH, InitialShardChecks, TWO_RESHARDINGS_EPOCH_LENGTH,
-    TestReshardingParametersBuilder, account_in_right_child, get_base_shard_layout,
+    INCREASED_EPOCH_LENGTH, TWO_RESHARDINGS_EPOCH_LENGTH, TestReshardingParametersBuilder,
+    account_in_right_child,
 };
 use crate::utils::resharding::AccountDeletedAfterSplit;
 use near_client::client_actor::AdvProduceBlockHeightSelection;
@@ -11,7 +11,6 @@ use std::collections::HashMap;
 #[test]
 fn slow_test_resharding_v3() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default().build_test();
@@ -21,11 +20,7 @@ fn slow_test_resharding_v3() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -38,7 +33,6 @@ fn slow_test_resharding_v3() {
 fn slow_test_resharding_v3_two_independent_splits() {
     init_test_logger();
     let second_resharding_boundary_account = "account2".parse().unwrap();
-    let initial_num_shards = get_base_shard_layout().num_shards();
 
     // TODO(resharding) Adjust the deleted account check to work with two reshardings.
     let mut test = TestReshardingParametersBuilder::default()
@@ -46,11 +40,7 @@ fn slow_test_resharding_v3_two_independent_splits() {
         .epoch_length(TWO_RESHARDINGS_EPOCH_LENGTH)
         .build_test();
     let trie_sanity_checks = test.trie_sanity_checks();
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -61,7 +51,6 @@ fn slow_test_resharding_v3_two_independent_splits() {
 #[test]
 fn slow_test_resharding_v3_drop_chunks_before() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -74,11 +63,7 @@ fn slow_test_resharding_v3_drop_chunks_before() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -90,7 +75,6 @@ fn slow_test_resharding_v3_drop_chunks_before() {
 #[test]
 fn slow_test_resharding_v3_drop_chunks_after() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -102,11 +86,7 @@ fn slow_test_resharding_v3_drop_chunks_after() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -118,7 +98,6 @@ fn slow_test_resharding_v3_drop_chunks_after() {
 #[test]
 fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -131,11 +110,7 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -147,7 +122,6 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
 #[test]
 fn slow_test_resharding_v3_drop_chunks_all() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -160,11 +134,7 @@ fn slow_test_resharding_v3_drop_chunks_all() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     test.run_until_resharding_mapping_removed();
 
@@ -176,7 +146,6 @@ fn slow_test_resharding_v3_drop_chunks_all() {
 #[test]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -192,11 +161,7 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
@@ -225,7 +190,6 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -241,11 +205,7 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
@@ -275,7 +235,6 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
     init_test_logger();
-    let initial_num_shards = get_base_shard_layout().num_shards();
     let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
 
     let mut test = TestReshardingParametersBuilder::default()
@@ -291,11 +250,7 @@ fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
         deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
     ]);
     test.on_each_request_node_block(deleted_account.block_action());
-    test.on_each_slowest_node_block(InitialShardChecks::new(initial_num_shards));
-    test.on_each_slowest_node_block(ChainStateDebugPrint::new());
-    test.on_each_slowest_node_block(trie_sanity_checks.block_action());
-    test.on_each_slowest_node_block(test.split_tracking());
-    test.on_each_slowest_node_block(test.parent_mapping_check());
+    test.add_default_checks(&trie_sanity_checks);
 
     // Fork the chain at the last block of the old shard layout.
     let resharding_height = test.run_until_resharding_block();
