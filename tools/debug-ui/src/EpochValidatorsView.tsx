@@ -1,3 +1,4 @@
+import { participationFindings } from './participationFindings';
 import { partition } from 'lodash';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useId, useState } from 'react';
@@ -559,6 +560,12 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
                     →
                 </button>
             </div>
+            {!isFetching && epochs && (!currentEpochId || epochs[1].epoch_id === currentEpochId) && (
+                <ParticipationReview
+                    epochId={epochs[1].epoch_id}
+                    rows={epochs[1].validator_info?.current_validators}
+                />
+            )}
             {epochs && renderVotingTracker(votingTrackerData, totalVotingStake)}
             <input
                 type="text"
@@ -593,6 +600,30 @@ export const EpochValidatorsView = ({ addr }: EpochValidatorViewProps) => {
         </div>
     );
 };
+
+
+function ParticipationReview({ epochId, rows }: { epochId: string; rows: unknown }) {
+    const findings = participationFindings(rows);
+    return (
+        <details>
+            <summary>Validator participation observations ({findings === null ? 'unavailable' : findings.length})</summary>
+            <p>Epoch {epochId}. Observed counters only; shortfalls may change during the epoch and do not establish fault or kickout.</p>
+            {findings === null ? <p>Participation data is unavailable.</p> : (
+                <table>
+                    <thead><tr><th>Account</th><th>Metric</th><th>Status</th><th>Produced</th><th>Expected</th></tr></thead>
+                    <tbody>
+                        {findings.map(row => (
+                            <tr key={row.accountId + ':' + row.metric}>
+                                <td>{row.accountId}</td><td>{row.metric}</td><td>{row.status}</td>
+                                <td>{row.produced ?? 'N/A'}</td><td>{row.expected ?? 'N/A'}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            )}
+        </details>
+    );
+}
 
 function isValidEpochData(data: EpochInfoResponse | undefined): data is EpochInfoResponse {
     const epochs = data?.status_response?.EpochInfo;
