@@ -575,24 +575,37 @@ impl ClientActor {
             .record_failed_to_serve(peer_id, self.clock.now_utc());
     }
 
-    fn reset_data_or_choose_a_sync_phase(&mut self, proof: &EpochSyncProofV1) {
+    fn reset_data_or_choose_a_sync_phase(&mut self, proof: &EpochSyncProof) {
+        let proof = proof.as_v1();
         let Ok(head) = self.client.chain.head() else {
             tracing::error!(target: "sync", "failed to read head while handling epoch sync proof");
             return;
         };
+        let chain = &self.client.chain;
         let epoch_sync = &self.client.sync_handler.epoch_sync;
-        if epoch_sync.proof_shows_head_beyond_horizon(&self.client.chain, proof, head.height) {
-            tracing::info!(target: "sync", head_height = head.height, "stale node validated epoch sync proof, requesting data reset");
-            if let Some(tx) = self.shutdown_signal.take() {
-                let _ = tx.send(ShutdownReason::EpochSyncDataReset);
-            }
-            return;
+        let beyond_horizon = epoch_sync.proof_shows_head_beyond_horizon(chain, proof, head.height);
+        if beyond_horizon {
+            self.reset_data(head.height);
+        } else {
+            self.choose_a_sync_phase(proof, head.height);
         }
+    }
+
+    /// Requests a data reset.
+    fn reset_data(&mut self, head_height: BlockHeight) {
+        tracing::info!(target: "sync", head_height, "stale node validated epoch sync proof, requesting data reset");
+        if let Some(tx) = self.shutdown_signal.take() {
+            let _ = tx.send(ShutdownReason::EpochSyncDataReset);
+        }
+    }
+
+    /// Keeps the store and picks the sync phase that catches up from the head.
+    fn choose_a_sync_phase(&mut self, proof: &EpochSyncProofV1, head_height: BlockHeight) {
         let min_peer_height = EpochSync::min_peer_height_for_proof(&self.client.chain, proof);
-        tracing::info!(target: "sync", head_height = head.height, min_peer_height, "epoch sync proof leaves the node inside the horizon, keeping the store");
-        if let Err(err) =
-            self.client.sync_handler.decide_initial_phase(&self.client.chain, min_peer_height)
-        {
+        tracing::info!(target: "sync", head_height, min_peer_height, "epoch sync proof leaves the node inside the horizon, keeping the store");
+        let initial_phase =
+            self.client.sync_handler.decide_initial_phase(&self.client.chain, min_peer_height);
+        if let Err(err) = initial_phase {
             tracing::error!(target: "sync", ?err, "failed to choose a sync phase from the epoch sync proof");
         }
     }
@@ -618,13 +631,12 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
                 return;
             }
         };
-        let proof = proof.into_v1();
 
         // Validate the proof without writing anything to the store.
         match self.client.sync_handler.epoch_sync.validate_proof(
             &self.client.sync_handler.sync_status,
             &self.client.chain,
-            &proof,
+            proof.as_v1(),
             &msg.from_peer,
             self.client.epoch_manager.as_ref(),
         ) {
@@ -659,7 +671,7 @@ impl Handler<EpochSyncResponseMessage> for ClientActor {
         if let Err(err) = self.client.sync_handler.epoch_sync.apply_validated_proof(
             &mut self.client.sync_handler.sync_status,
             &mut self.client.chain,
-            proof,
+            proof.into_v1(),
             self.client.epoch_manager.as_ref(),
         ) {
             tracing::error!(target: "sync", ?err, "failed to apply epoch sync proof");
