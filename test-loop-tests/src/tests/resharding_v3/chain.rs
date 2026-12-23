@@ -8,9 +8,8 @@ use near_client::client_actor::AdvProduceBlockHeightSelection;
 use near_o11y::testonly::init_test_logger;
 use std::collections::HashMap;
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -36,9 +35,8 @@ fn slow_test_resharding_v3() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_two_independent_splits() {
     init_test_logger();
     let second_resharding_boundary_account = "account2".parse().unwrap();
@@ -62,9 +60,8 @@ fn slow_test_resharding_v3_two_independent_splits() {
     trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_before() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -93,9 +90,8 @@ fn slow_test_resharding_v3_drop_chunks_before() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_after() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -123,9 +119,8 @@ fn slow_test_resharding_v3_drop_chunks_after() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -154,9 +149,8 @@ fn slow_test_resharding_v3_drop_chunks_before_and_after() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_drop_chunks_all() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -185,9 +179,8 @@ fn slow_test_resharding_v3_drop_chunks_all() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -233,12 +226,11 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) processed in the order B -> B'.
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -284,13 +276,12 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 // Scenario:
 // Two double signed blocks B(height=15) and B'(height=15) and a third block C(height=19)
 // processed in the order B -> B' -> C.
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();

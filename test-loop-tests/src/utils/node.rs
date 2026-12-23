@@ -14,7 +14,7 @@ use near_client::client_actor::ClientActor;
 use near_client::{
     Client, ProcessTxRequest, ProcessTxResponse, Query, QueryError, ViewClientActor,
 };
-use near_crypto::PublicKey;
+use near_crypto::PublicKeyOrHandle;
 use near_jsonrpc::client::JsonRpcClient;
 use near_jsonrpc_primitives::errors::RpcError;
 use near_jsonrpc_primitives::types::query::{RpcQueryRequest, RpcQueryResponse};
@@ -36,8 +36,8 @@ use near_primitives::types::{
 };
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
-    AccessKeyView, AccountView, FinalExecutionOutcomeView, FinalExecutionStatus, QueryRequest,
-    QueryResponse, QueryResponseKind,
+    AccessKeyView, AccountView, FinalExecutionOutcomeView, FinalExecutionOutcomeWithReceiptView,
+    FinalExecutionStatus, QueryRequest, QueryResponse, QueryResponseKind,
 };
 use near_store::Store;
 use near_store::adapter::StoreAdapter as _;
@@ -302,11 +302,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_access_key_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<AccessKeyView, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewAccessKey {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::AccessKey(access_key_view) = response.kind else {
             panic!("unexpected query response type")
@@ -317,11 +317,11 @@ impl<'a> TestLoopNode<'a> {
     pub fn view_gas_key_nonces_query(
         &self,
         account_id: &AccountId,
-        public_key: &PublicKey,
+        public_key: impl Into<PublicKeyOrHandle>,
     ) -> Result<Vec<Nonce>, QueryError> {
         let response = self.runtime_query(QueryRequest::ViewGasKeyNonces {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         })?;
         let QueryResponseKind::GasKeyNonces(view) = response.kind else {
             panic!("unexpected query response type")
@@ -889,4 +889,32 @@ impl<'a> NodeRunner<'a> {
     fn calculate_block_distance_timeout(&self, num_blocks: usize) -> Duration {
         self.client().config.max_block_production_delay.get() * (num_blocks as u32 + 1)
     }
+}
+
+/// Asserts that a transaction status with receipts lists the receipt of every receipt outcome,
+/// except the first receipt of a transaction sent to the signer's own account, which the status
+/// does not list.
+pub fn assert_receipts_match_outcomes(outcome: &FinalExecutionOutcomeWithReceiptView) {
+    let final_outcome = &outcome.final_outcome;
+    let mut outcome_receipt_ids: HashSet<CryptoHash> =
+        final_outcome.receipts_outcome.iter().map(|receipt_outcome| receipt_outcome.id).collect();
+    let transaction = final_outcome.transaction.as_signed().unwrap();
+    if transaction.signer_id == transaction.receiver_id {
+        outcome_receipt_ids.remove(&final_outcome.transaction_outcome.outcome.receipt_ids[0]);
+    }
+    let receipt_ids: HashSet<CryptoHash> =
+        outcome.receipts.iter().map(|receipt| receipt.receipt_id).collect();
+    assert_eq!(outcome_receipt_ids, receipt_ids);
+}
+
+/// The tokens a transaction and all its receipts burnt. After its refunds land, the signer has
+/// paid its deposits plus this.
+pub fn total_tokens_burnt(outcome: &FinalExecutionOutcomeView) -> Balance {
+    outcome
+        .receipts_outcome
+        .iter()
+        .map(|receipt_outcome| receipt_outcome.outcome.tokens_burnt)
+        .fold(outcome.transaction_outcome.outcome.tokens_burnt, |total, burnt| {
+            total.checked_add(burnt).unwrap()
+        })
 }

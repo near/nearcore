@@ -1,9 +1,6 @@
 use crate::spice::chunk_executor_actor::{
-    CatchupFinished, ChunkExecutorActor, is_descendant_of_final_execution_head,
-};
-use crate::spice::chunk_executor_actor::{ExecutorApplyChunksDone, get_witness};
-use crate::spice::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, receipt_proof_exists, save_receipt_proof,
+    CatchupFinished, ChunkExecutorActor, ExecutorApplyChunksDone,
+    ExecutorIncomingUnverifiedReceipts, is_descendant_of_final_execution_head,
 };
 use crate::spice::data_distributor_actor::SpiceDataDistributorAdapter;
 use crate::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
@@ -408,11 +405,7 @@ fn simulate_single_outgoing_message(actors: &mut [TestActor], message: &Outgoing
             for receipt_proof in receipt_proofs {
                 actors.iter_mut().for_each(|actor| {
                     if actor.actor.validator_signer.get().is_some() {
-                        let id = ReceiptProofId::new(
-                            *block_hash,
-                            receipt_proof.1.from_shard_id,
-                            receipt_proof.1.to_shard_id,
-                        );
+                        let id = ReceiptProofId::from_shard_proof(*block_hash, &receipt_proof.1);
                         actor.handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
                             id,
                             receipt_proof: receipt_proof.clone(),
@@ -590,8 +583,7 @@ fn execute_blocks_until_final_execution_head_moves(
     panic!("final execution head did not move within {block_limit} blocks");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_blocks() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(3, outgoing_sc);
@@ -625,8 +617,7 @@ fn declared_needs(outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>) -> Vec<S
 
 /// A shard missing a receipt proof from a block that another shard of the node applies, and has not
 /// applied yet, waits for that application, which saves the proof.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_missing_receipt_proof_from_a_block_another_executor_applies_is_not_declared_needed() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -663,8 +654,7 @@ fn test_a_missing_receipt_proof_from_a_block_another_executor_applies_is_not_dec
     assert_eq!(declared_needs(&mut outgoing_rc), vec![]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_missing_receipt_proof_from_a_block_a_catching_up_executor_parks_is_declared_needed() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -700,8 +690,7 @@ fn test_a_missing_receipt_proof_from_a_block_a_catching_up_executor_parks_is_dec
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_releasing_the_receipts_below_the_shard_final_execution_head() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(1, outgoing_sc);
@@ -731,8 +720,7 @@ fn test_releasing_the_receipts_below_the_shard_final_execution_head() {
     assert_eq!(reported_heights, expected_heights);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_non_validator_executing_blocks() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -748,8 +736,7 @@ fn test_non_validator_executing_blocks() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_scheduling_same_block_twice() {
     let (outgoing_sc, _outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -771,8 +758,7 @@ fn test_scheduling_same_block_twice() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_same_block_twice() {
     let (outgoing_sc, _outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -789,8 +775,7 @@ fn test_executing_same_block_twice() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_execution_result_endorsement_trigger_next_blocks_execution() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -819,8 +804,7 @@ fn test_execution_result_endorsement_trigger_next_blocks_execution() {
     assert!(block_executed(&actors[0], &fork_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_new_receipts_trigger_next_blocks_execution() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -847,8 +831,7 @@ fn test_new_receipts_trigger_next_blocks_execution() {
     assert!(block_executed(&actors[0], &fork_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_without_execution_result() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -864,8 +847,7 @@ fn test_not_executing_without_execution_result() {
     assert!(!block_executed(&actors[0], &blocks[1]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_without_receipts() {
     let (outgoing_sc, _outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -881,8 +863,7 @@ fn test_not_executing_without_receipts() {
     assert!(!block_executed(&actors[0], &blocks[1]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_forks() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -908,8 +889,7 @@ fn test_executing_forks() {
     assert!(block_executed(&actors[0], &fork_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_forks_past_final_execution_head() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(1, outgoing_sc);
@@ -924,8 +904,7 @@ fn test_not_executing_forks_past_final_execution_head() {
     assert!(!block_executed(&actors[0], &fork_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_applying_forks_past_final_execution_head() {
     let (outgoing_sc, _outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(1, outgoing_sc);
@@ -972,8 +951,7 @@ fn test_not_applying_forks_past_final_execution_head() {
     assert!(!block_executed(&actors[0], &fork_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_dropping_a_parked_fork_once_the_final_execution_head_passes_it() {
     const NUM_SHARDS: usize = 2;
     const NODE: usize = 0;
@@ -1007,8 +985,7 @@ fn test_dropping_a_parked_fork_once_the_final_execution_head_passes_it() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_final_execution_head_is_updated_when_tracking_no_shards() {
     init_test_logger();
 
@@ -1056,8 +1033,7 @@ fn test_final_execution_head_is_updated_when_tracking_no_shards() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_with_bad_receipts() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1090,8 +1066,7 @@ fn test_not_executing_with_bad_receipts() {
     assert!(!block_executed(&actors[0], &blocks[1]));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_extra_pending_bad_receipt_proof_does_not_prevent_execution() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1128,8 +1103,7 @@ fn test_extra_pending_bad_receipt_proof_does_not_prevent_execution() {
     assert!(block_executed(&actors[0], &second_block));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_valid_network_receipt_is_saved() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1144,18 +1118,19 @@ fn test_a_valid_network_receipt_is_saved() {
     // path can put it in this actor's store.
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
-    assert!(receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_an_invalid_network_receipt_is_dropped() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1173,13 +1148,15 @@ fn test_an_invalid_network_receipt_is_dropped() {
         Balance::from_near(1),
         PROTOCOL_VERSION,
     ));
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     let store = actors[0].chain.chain_store.store();
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     // Nothing is buffered for a later retry either.
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
 }
@@ -1187,8 +1164,7 @@ fn test_an_invalid_network_receipt_is_dropped() {
 /// A receipt for a tracked shard that arrives before anything created that shard's
 /// executor is buffered, not dropped, and saved once the source block's execution results
 /// are endorsed.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_results_are_endorsed()
  {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
@@ -1201,14 +1177,16 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     // Buffered, not dropped: the source block's execution results are not in yet.
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 
     actors[0].handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
@@ -1216,13 +1194,12 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     record_endorsements(&mut actors, &block);
     actors[0].handle_with_internal_events(ExecutionResultEndorsed { block_hash: *block.hash() });
 
-    assert!(receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
 /// A receipt for a shard this node does not track is dropped, not buffered: an early
 /// receipt must not create an executor for a shard the node has no business executing.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_for_an_untracked_shard_is_dropped() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1237,16 +1214,14 @@ fn test_a_receipt_for_an_untracked_shard_is_dropped() {
 
     let to_shard_id = untracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
 
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_a_receipt_buffered_below_the_shard_final_execution_head_is_dropped() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1259,9 +1234,9 @@ fn test_a_receipt_buffered_below_the_shard_final_execution_head_is_dropped() {
     }
     let to_shard_id = tracked_shard(&actors[0], &fork_block);
     let from_shard_id = untracked_shard(&actors[0], &fork_block);
-    let id = ReceiptProofId::new(*fork_block.hash(), from_shard_id, to_shard_id);
     let receipt_proof =
         ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] });
+    let id = ReceiptProofId::from_shard_proof(*fork_block.hash(), &receipt_proof.1);
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 
@@ -1296,8 +1271,7 @@ fn released_shards(outgoing_rc: &mut UnboundedReceiver<OutgoingMessage>) -> Vec<
     released
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_final_head_moves() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1324,8 +1298,7 @@ fn test_releasing_the_receipts_into_a_shard_whose_executor_is_evicted_once_the_f
     assert_eq!(releases, vec![first_height + 2]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_releasing_after_a_restart_the_receipts_into_a_shard_the_node_stops_applying() {
     init_test_logger();
     let shard_layout = ShardLayout::multi_shard(2, 0);
@@ -1458,8 +1431,7 @@ fn outgoing_receipt_proof_to(
     proof.expect("executing a block should send receipt proofs into the tracked shard")
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_receipts_arriving_after_execution_scheduled_are_not_pending() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(2, outgoing_sc);
@@ -1502,8 +1474,7 @@ fn test_receipts_arriving_after_execution_scheduled_are_not_pending() {
     assert_eq!(actors[0].actor.pending_receipts_count(), 0, "pending receipts are saved")
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_tracking_several_shards() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1533,8 +1504,7 @@ fn test_tracking_several_shards() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_sending_witness_when_not_validator() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1558,8 +1528,7 @@ fn test_not_sending_witness_when_not_validator() {
     assert_eq!(witnesses.len(), 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_chain_of_ready_blocks() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1585,8 +1554,7 @@ fn test_executing_chain_of_ready_blocks() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_out_of_order() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1608,8 +1576,7 @@ fn test_not_executing_out_of_order() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_is_saved() {
     let (outgoing_sc, _outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1622,12 +1589,15 @@ fn test_witness_is_saved() {
     actor.handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
     assert!(block_executed(&actor, &block));
 
-    let witness = get_witness(actor.chain.chain_store().store_ref(), block.hash(), shard_id);
-    assert!(witness.is_some());
+    let chunk_store = actor.chain.chain_store().chunk_store();
+    let witness = chunk_store.get_witness(block.hash(), shard_id).expect("witness is saved");
+    assert_eq!(
+        chunk_store.get_contract_accesses(block.hash(), shard_id),
+        Some(witness.contract_accesses().iter().cloned().collect()),
+    );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_witness_is_valid() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -1682,8 +1652,7 @@ fn test_witness_is_valid() {
     assert!(count_witnesses > 0);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_actor_catches_up_on_start_from_genesis() {
     let (outgoing_sc, mut _outgoing_rc) = unbounded();
     let mut actors = setup_with_shards(1, outgoing_sc);
@@ -1699,8 +1668,7 @@ fn test_actor_catches_up_on_start_from_genesis() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_actor_catches_up_on_start_from_final_execution_head() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let signer =
@@ -1875,8 +1843,7 @@ fn pre_spice_boundary_chain() -> (Chain, Arc<ValidatorSigner>, Vec<Arc<Block>>) 
 /// Re-seeding the execution heads from sibling boundary forks changes nothing:
 /// both setters are forward-only, and every first spice block on a same-height
 /// fork resolves the same last final block.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_activation_head_seeding_is_idempotent_across_sibling_boundary_forks() {
     let (mut chain, signer, blocks) = pre_spice_boundary_chain();
     let spice_protocol_version = ProtocolFeature::Spice.protocol_version();
@@ -1948,8 +1915,7 @@ fn test_activation_head_seeding_is_idempotent_across_sibling_boundary_forks() {
 /// - a fork that branched below the seeded head and skipped its height has no
 ///   ancestor at that height, fails the check, and so never executes — only a
 ///   losing fork can have that shape, since the seeded head is a final block.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_activation_seeded_head_rejects_height_skipping_boundary_fork() {
     let (mut chain, signer, blocks) = pre_spice_boundary_chain();
     let spice_protocol_version = ProtocolFeature::Spice.protocol_version();
@@ -2254,7 +2220,10 @@ impl BoundaryActor {
             let expected = produced(shard_uid);
             for to_shard_id in self.shard_layout.shard_ids() {
                 assert_eq!(
-                    receipt_proof_exists(&store, &block_hash, to_shard_id, from_shard_id),
+                    store.chain_store().receipt_proof_exists(
+                        &SpiceChunkId { block_hash, shard_id: from_shard_id },
+                        to_shard_id
+                    ),
                     expected,
                     "receipt proof {from_shard_id} -> {to_shard_id} at last pre-spice block {block_hash}",
                 );
@@ -2266,8 +2235,7 @@ impl BoundaryActor {
 /// The boundary bootstrap has to survive a shard it cannot synthesize. That
 /// shard's bootstrap must fail on its own without taking the other shards' work
 /// with it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_isolates_a_shard_it_cannot_synthesize() {
     let mut boundary = setup_boundary_actor();
     let shard_uids: Vec<ShardUId> = boundary.shard_layout.shard_uids().collect();
@@ -2292,8 +2260,7 @@ fn test_boundary_bootstrap_isolates_a_shard_it_cannot_synthesize() {
 
 /// The bootstrap's sends are not persisted, so a restart that finds the last
 /// pre-spice block at the head re-runs it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_reruns_on_startup_from_head() {
     let mut boundary = setup_boundary_actor();
     let shard_uids: Vec<ShardUId> = boundary.shard_layout.shard_uids().collect();
@@ -2310,8 +2277,7 @@ fn test_boundary_bootstrap_reruns_on_startup_from_head() {
 /// With a pre-spice head on startup, the bootstrap re-runs for every last pre-spice block
 /// past the final head, not only the head's. Here the head is a sibling of another last
 /// pre-spice block, at the same height.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_reruns_on_startup_from_forks() {
     let mut boundary = setup_boundary_actor();
     let shard_uids: Vec<ShardUId> = boundary.shard_layout.shard_uids().collect();
@@ -2342,8 +2308,7 @@ fn test_boundary_bootstrap_reruns_on_startup_from_forks() {
 /// heads still point at pre-spice blocks until it is executed. A restart in that window
 /// re-runs the bootstrap and applies the first spice block, although `all_next_block_hashes`
 /// has no entry from the pre-spice final execution head to the last pre-spice block.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_reruns_on_startup_after_first_spice_block() {
     let mut boundary = setup_boundary_actor();
     let shard_uids: Vec<ShardUId> = boundary.shard_layout.shard_uids().collect();
@@ -2363,8 +2328,7 @@ fn test_boundary_bootstrap_reruns_on_startup_after_first_spice_block() {
 /// A first spice block parked on the last pre-spice block's receipt proofs, as
 /// after a restart, is applied once the bootstrap persists them: nothing else
 /// re-drives the parked queue for the receipts produced locally.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_wakes_parked_first_spice_block() {
     let mut boundary = setup_boundary_actor();
     let shard_uids: Vec<ShardUId> = boundary.shard_layout.shard_uids().collect();
@@ -2384,8 +2348,7 @@ fn test_boundary_bootstrap_wakes_parked_first_spice_block() {
 
 /// A chunk producer that recorded the boundary block's transitions sends its receipts
 /// and witness, and a designated validator broadcasts its endorsement.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_sends_by_role() {
     let mut boundary = setup_boundary_actor_with(&["test0", "test1"], &[], Some("test0"));
     boundary.record_pre_spice_state_transitions();
@@ -2395,8 +2358,7 @@ fn test_boundary_bootstrap_sends_by_role() {
 
 /// Without recorded transitions a chunk producer has no witness to send; its receipts
 /// and endorsement still go out.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_without_recorded_transitions_sends_no_witness() {
     let mut boundary = setup_boundary_actor_with(&["test0", "test1"], &[], Some("test0"));
     let node_account = AccountId::from_str("test0").unwrap();
@@ -2405,8 +2367,7 @@ fn test_boundary_bootstrap_without_recorded_transitions_sends_no_witness() {
 
 /// An epoch validator outside a chunk's designated set records its endorsement only
 /// locally, since peers reject it before the chunk is fallback-eligible.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_non_designated_validator_endorses_locally() {
     // More validators than mandates per shard, so each chunk's designated set leaves
     // some out. A single block producer keeps the spice upgrade vote reachable.
@@ -2437,8 +2398,7 @@ fn test_boundary_bootstrap_non_designated_validator_endorses_locally() {
 
 /// A node whose signer is not an epoch validator neither produces nor endorses:
 /// it only persists the receipt proofs for its own use.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_boundary_bootstrap_non_validator_sends_nothing() {
     let mut boundary = setup_boundary_actor_with(&["test0"], &[], Some("test1"));
     boundary.record_pre_spice_state_transitions();
@@ -2448,8 +2408,7 @@ fn test_boundary_bootstrap_non_validator_sends_nothing() {
 
 /// A canonical block at or below the final execution head is still applied: that head waits only on
 /// the shards tracked this epoch, so a shard caught up for the next epoch can lag behind it.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_canonical_blocks_at_or_below_final_execution_head() {
     let (outgoing_sc, mut outgoing_rc) = unbounded();
     let mut actors = setup_with_non_validator(outgoing_sc);
@@ -2617,15 +2576,14 @@ impl CatchUpTest {
                 empty_outgoing_receipt_proofs(chain, sync_header.prev_hash(), from_shard_id);
             let proof =
                 proofs.into_iter().find(|proof| proof.1.to_shard_id == self.shard_id).unwrap();
-            save_receipt_proof(&mut store_update, sync_header.hash(), &proof);
+            store_update.chain_store_update().set_receipt_proof(sync_header.hash(), &proof);
         }
         store_update.commit();
         block
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_parking_again_the_blocks_of_a_caught_up_shard_on_startup() {
     // The shard's catchup finished, and the node restarted in the next epoch.
     let mut catch_up = CatchUpTest::setup();
@@ -2642,8 +2600,7 @@ fn test_parking_again_the_blocks_of_a_caught_up_shard_on_startup() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_declaring_the_receipts_from_the_sync_block_a_caught_up_shard_misses() {
     // The shard's catchup finished, and the node restarted in the next epoch.
     let mut catch_up = CatchUpTest::setup();
@@ -2679,8 +2636,7 @@ fn test_declaring_the_receipts_from_the_sync_block_a_caught_up_shard_misses() {
     assert_eq!(needs, vec![(catch_up.shard_id, sources)]);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_parking_again_the_blocks_of_a_shard_still_being_caught_up() {
     // The shard's catchup is still running.
     let mut catch_up = CatchUpTest::setup();
@@ -2696,8 +2652,7 @@ fn test_not_parking_again_the_blocks_of_a_shard_still_being_caught_up() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_parking_again_the_blocks_of_a_shard_once_its_catchup_finishes() {
     // Restarted before the shard's catchup finishes, the node processed the blocks after the final
     // execution head.
@@ -2719,8 +2674,7 @@ fn test_parking_again_the_blocks_of_a_shard_once_its_catchup_finishes() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_keeping_parked_canonical_blocks_below_the_final_execution_head() {
     // The shard's catchup is still running, and the node processes the blocks up to the final
     // execution head, which wait for it.
@@ -2738,8 +2692,7 @@ fn test_keeping_parked_canonical_blocks_below_the_final_execution_head() {
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_executing_a_shard_still_being_caught_up() {
     // The shard's catchup is still running, and the node has what the block after the sync block
     // needs to apply the shard.
@@ -2754,8 +2707,7 @@ fn test_not_executing_a_shard_still_being_caught_up() {
     assert!(chunk_store.get_chunk_extra(block.hash(), &catch_up.shard_uid).is_err());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_a_shard_once_its_catchup_finishes() {
     // The shard's catchup finished, and the node has what the block after the sync block needs to
     // apply the shard.
@@ -2771,8 +2723,7 @@ fn test_executing_a_shard_once_its_catchup_finishes() {
     assert!(chunk_store.get_chunk_extra(block.hash(), &catch_up.shard_uid).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_a_block_parked_during_the_catchup_once_it_finishes() {
     // The node processed the block after the sync block while the shard's catchup was running, and
     // has what the block needs to apply the shard.
@@ -2789,8 +2740,7 @@ fn test_executing_a_block_parked_during_the_catchup_once_it_finishes() {
     assert!(chunk_store.get_chunk_extra(block.hash(), &catch_up.shard_uid).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_postprocessing_again_a_block_a_catch_up_shard_applies() {
     // The node, which tracks no shard in the catch-up epoch, postprocessed the blocks after the
     // final execution head as it processed them.
@@ -2815,8 +2765,7 @@ fn test_not_postprocessing_again_a_block_a_catch_up_shard_applies() {
     assert_eq!(catch_up.test_actor.actor.postprocessed_blocks, postprocessed_blocks);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_a_caught_up_shard_with_blocks_parked_below_its_sync_block() {
     // The shard's catchup is still running, and a block below the sync block, which the shard never
     // applies, is still parked, as after a restart that changed the tracked shards. The node has
@@ -2842,8 +2791,7 @@ fn test_executing_a_caught_up_shard_with_blocks_parked_below_its_sync_block() {
     assert!(chunk_store.get_chunk_extra(block.hash(), &catch_up.shard_uid).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_executing_a_shard_caught_up_before_the_final_execution_head_passes_its_sync_block() {
     // Restarted early in the epoch with changed tracked shards, the node has a block below the sync
     // block parked, which the shard never applies, and its final execution head is below that
@@ -2876,8 +2824,7 @@ fn test_executing_a_shard_caught_up_before_the_final_execution_head_passes_its_s
     assert!(chunk_store.get_chunk_extra(block.hash(), &catch_up.shard_uid).is_ok());
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_not_moving_the_flat_head_of_a_caught_up_shard_for_a_fork() {
     // The shard's state was synced at the sync block, where its flat head is, and it has the delta
     // of the block after it, which a fork block next to the final execution head branches off.

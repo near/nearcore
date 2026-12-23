@@ -245,7 +245,7 @@ impl User for RpcUser {
     ) -> Result<AccessKeyView, String> {
         let query = QueryRequest::ViewAccessKey {
             account_id: account_id.clone(),
-            public_key: public_key.clone(),
+            public_key: public_key.into(),
         };
         match self.query(query)?.kind {
             QueryResponseKind::AccessKey(access_key) => Ok(access_key),

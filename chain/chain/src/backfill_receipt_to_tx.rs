@@ -79,12 +79,6 @@ pub struct BackfillStats {
 }
 
 impl BackfillStats {
-    /// Total "dropped" data points: receipts we could not backfill because something upstream
-    /// was missing. Used as the denominator in the data-quality threshold check.
-    pub fn missing_total(&self) -> u64 {
-        self.missing_outcomes + self.missing_child_receipts + self.missing_parent_receipts
-    }
-
     /// Fold another set of stats into this one.
     pub fn add(&mut self, other: &BackfillStats) {
         self.blocks_processed += other.blocks_processed;

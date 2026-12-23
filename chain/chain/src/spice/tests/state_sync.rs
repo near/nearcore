@@ -24,8 +24,7 @@ use near_store::DBCol;
 use near_store::adapter::StoreAdapter as _;
 use std::sync::Arc;
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_certification_window_reaches_past_a_partly_certified_block() {
     let (mut chain, _core_reader) = setup();
     let blocks = build_chain_with_staggered_certification(&mut chain);
@@ -46,8 +45,7 @@ fn test_certification_window_reaches_past_a_partly_certified_block() {
     );
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_state_sync_rebuilds_uncertified_chunks_under_staggered_certification() {
     let (mut chain, _core_reader) = setup();
     let blocks = build_chain_with_staggered_certification(&mut chain);
@@ -63,8 +61,7 @@ fn test_state_sync_rebuilds_uncertified_chunks_under_staggered_certification() {
     process_block(&mut chain, sync_block);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_state_sync_rebuilds_uncertified_chunks_down_to_the_last_pre_spice_block() {
     let mut chain = setup_pre_spice_chain_with_epoch_length(2, 5);
     let (last_pre_spice, _) = grow_to_last_pre_spice_block(&mut chain);
@@ -96,8 +93,7 @@ fn test_state_sync_rebuilds_uncertified_chunks_down_to_the_last_pre_spice_block(
     assert_state_sync_rebuilds_uncertified_chunks(&mut chain, &sync_block);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_state_sync_to_the_first_spice_block_seeds_the_last_pre_spice_block() {
     let mut chain = setup_pre_spice_chain_with_epoch_length(2, 5);
     let (last_pre_spice, _) = grow_to_last_pre_spice_block(&mut chain);
@@ -117,8 +113,7 @@ fn test_state_sync_to_the_first_spice_block_seeds_the_last_pre_spice_block() {
     assert_eq!(recorded_uncertified_chunks(&chain, &last_pre_spice), Some(seeded));
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_certification_window_stops_at_a_missing_body() {
     let (mut chain, _core_reader) = setup();
     let blocks = build_chain_with_staggered_certification(&mut chain);

@@ -275,17 +275,6 @@ pub enum ShardStateSyncResponseHeader {
 }
 
 impl ShardStateSyncResponseHeader {
-    /// The chunk to apply after downloading the state. `None` under spice, where the
-    /// downloaded state already includes the sync block's chunk.
-    #[inline]
-    pub fn take_chunk(self) -> Option<ShardChunk> {
-        match self {
-            Self::V1(header) => Some(ShardChunk::V1(header.chunk)),
-            Self::V2(header) => Some(header.chunk),
-            Self::V3(_) => None,
-        }
-    }
-
     #[inline]
     pub fn cloned_chunk(&self) -> Option<ShardChunk> {
         match self {

@@ -481,9 +481,16 @@ and ignores the protobuf copy of the handshake. Both sides use the encoding of
 the handshake for the rest of the connection. The first frame of a connection
 is treated as borsh if it parses as a borsh header, and as a protobuf message
 otherwise; a node which accepts only borsh closes the connection in the latter
-case. We should be careful when making changes to messages. Only messages
-implementing `BorshSerialize`, `BorshDeserialize` can be sent. We also use
-`borsh` for database storage.
+case. Peer messages implement `BorshSerialize`, `BorshDeserialize` and
+`BorshDeserializeBounded`. We also use `borsh` for database storage.
+
+Before the handshake completes, each borsh body uses `low_bytes`. Afterwards the
+header kind selects the
+[decode limit](../advanced_configuration/networking.md#decode-memory-limits).
+The node checks the kind against the body only after decoding succeeds, so any
+body can cost up to `high_bytes`. A mismatch closes the connection. Exceeding
+the budget drops only that message. Protobuf and payloads decoded later have
+no such budget.
 
 ## 10.3 Messages sent/received through `chain/jsonrpc`
 

@@ -1,21 +1,17 @@
 [workspace.package]
-version = "0.0.0"                               # managed by cargo-workspaces, see below
+# Shared version of all public crates in the workspace. Set to 0.0.0 on
+# master; release prep bumps it to the real publish version (and bumps
+# neard/Cargo.toml's version independently). Most crates are not stable on
+# purpose, as maintaining API compatibility is a significant developer time
+# expense. Only bump 0.x.* to 0.(x+1).0 on any nearcore release as nearcore
+# does not guarantee semver compatibility -- api can change without a
+# protocol upgrade.
+version = "0.0.0"
 authors = ["Near Inc <hello@nearprotocol.com>"]
 edition = "2024"
 rust-version = "1.100.0"
 repository = "https://github.com/near/nearcore"
 license = "MIT OR Apache-2.0"
-
-[workspace.metadata.workspaces]
-# Shared version of all public crates in the workspace.
-# This is only used for crates that are not stable.
-# Most crates are not stable on purpose, as maintaining API compatibility is a
-# significant developer time expense. Please think thoroughly before adding
-# anything to the list of stable crates.
-# Only bump  0.x.* to 0.(x+1).0 on any nearcore release as nearcore does not guarantee
-# semver compatibility. i.e. api can change without a protocol upgrade.
-version = "0.20.1"
-exclude = ["neard"]
 
 [workspace]
 resolver = "2"
@@ -66,6 +62,7 @@ members = [
     "runtime/runtime-params-estimator/estimator-warehouse",
     "test-loop-tests",
     "test-utils/store-validator",
+    "test-utils/test-macros",
     "test-utils/testlib",
     "tools/cloud-archive",
     "tools/database",
@@ -100,6 +97,10 @@ perf = { level = "deny", priority = -50 }
 single_char_pattern = "allow"
 
 assigning_clones = "deny"
+# "warn", not "deny": CI runs clippy with `-D warnings`, so this is still an error there. A
+# local run without `protocol_feature_spice` only warns, on the `not(feature =
+# "protocol_feature_spice")` ignores, which have no reason.
+ignore_without_reason = "warn"
 clone_on_copy = "deny"
 derivable_impls = "deny"
 disallowed_types = "deny"
@@ -205,62 +206,63 @@ near-account-id = { version = "3.0.0", features = ["serde", "borsh"] }
 near-gas = { version = "0.3.2" }
 near-token = { version = "0.3.2" }
 near-database-tool = { path = "tools/database" }
-near-async = { path = "core/async" }
-near-async-derive = { path = "core/async-derive" }
-near-cache = { path = "utils/near-cache" }
+near-async = { path = "core/async", version = "0.0.0"}
+near-async-derive = { path = "core/async-derive", version = "0.0.0"}
+near-cache = { path = "utils/near-cache", version = "0.0.0"}
 near-chain = { path = "chain/chain" }
-near-chain-configs = { path = "core/chain-configs" }
+near-chain-configs = { path = "core/chain-configs", version = "0.0.0"}
 near-replay = { path = "chain/replay" }
-near-chain-primitives = { path = "chain/chain-primitives" }
+near-chain-primitives = { path = "chain/chain-primitives", version = "0.0.0"}
 near-chunks = { path = "chain/chunks" }
-near-chunks-primitives = { path = "chain/chunks-primitives" }
+near-chunks-primitives = { path = "chain/chunks-primitives", version = "0.0.0"}
 near-client = { path = "chain/client" }
-near-client-primitives = { path = "chain/client-primitives" }
+near-client-primitives = { path = "chain/client-primitives", version = "0.0.0"}
 near-cloud-archive-tool = { path = "tools/cloud-archive" }
 near-cold-store-tool = { path = "tools/cold-store", package = "cold-store-tool" }
-near-config-utils = { path = "utils/config" }
+near-config-utils = { path = "utils/config", version = "0.0.0"}
 nearcore = { path = "nearcore", default-features = false }
-near-crypto = { path = "core/crypto", default-features = false }
-near-dyn-configs = { path = "core/dyn-configs" }
+near-crypto = { path = "core/crypto", default-features = false, version = "0.0.0"}
+near-dyn-configs = { path = "core/dyn-configs", version = "0.0.0"}
 near-epoch-manager = { path = "chain/epoch-manager" }
-near-external-storage = { path = "core/external-storage" }
+near-external-storage = { path = "core/external-storage", version = "0.0.0"}
 near-flat-storage = { path = "tools/flat-storage" }
 near-fork-network = { path = "tools/fork-network" }
-near-fmt = { path = "utils/fmt" }
+near-fmt = { path = "utils/fmt", version = "0.0.0"}
 near-indexer = { path = "chain/indexer" }
-near-indexer-primitives = { path = "chain/indexer-primitives" }
+near-indexer-primitives = { path = "chain/indexer-primitives", version = "0.0.0"}
 near-jsonrpc = { path = "chain/jsonrpc" }
 near-jsonrpc-client-internal = { path = "chain/jsonrpc/client" }
 near-jsonrpc-primitives = { path = "chain/jsonrpc-primitives", features = [
     "full",
-] }
+], version = "0.0.0"}
 near-mainnet-res = { path = "utils/mainnet-res" }
 near-mirror = { path = "tools/mirror" }
 near-network = { path = "chain/network" }
-near-o11y = { path = "core/o11y" }
-near-parameters = { path = "core/parameters" }
+near-o11y = { path = "core/o11y", version = "0.0.0"}
+near-parameters = { path = "core/parameters", version = "0.0.0"}
 near-ping = { path = "tools/ping" }
 near-pool = { path = "chain/pool" }
-near-primitives = { path = "core/primitives" }
-near-primitives-core = { path = "core/primitives-core" }
+near-primitives = { path = "core/primitives", version = "0.0.0"}
+near-primitives-core = { path = "core/primitives-core", version = "0.0.0"}
 near-replay-archive-tool = { path = "tools/replay-archive" }
 near-replay-tool = { path = "tools/replay" }
 near-rosetta-rpc = { path = "chain/rosetta-rpc" }
-near-runtime = { path = "runtime/runtime" }
-near-stable-hasher = { path = "utils/near-stable-hasher" }
+near-runtime = { path = "runtime/runtime", version = "0.0.0"}
+near-stable-hasher = { path = "utils/near-stable-hasher", version = "0.0.0"}
 near-state-viewer = { path = "tools/state-viewer", package = "state-viewer" }
-near-schema-checker-macro = { path = "core/schema-checker/schema-checker-macro" }
-near-schema-checker-core = { path = "core/schema-checker/schema-checker-core" }
-near-schema-checker-lib = { path = "core/schema-checker/schema-checker-lib" }
-near-store = { path = "core/store" }
+near-schema-checker-macro = { path = "core/schema-checker/schema-checker-macro", version = "0.0.0"}
+near-schema-checker-core = { path = "core/schema-checker/schema-checker-core", version = "0.0.0"}
+near-schema-checker-lib = { path = "core/schema-checker/schema-checker-lib", version = "0.0.0"}
+near-store = { path = "core/store", version = "0.0.0"}
 near-rpc-probe = { path = "benchmarks/rpc-probe" }
 near-transactions-generator = { path = "benchmarks/transactions-generator" }
 near-telemetry = { path = "chain/telemetry" }
 near-test-contracts = { path = "runtime/near-test-contracts" }
-near-time = { path = "core/time" }
+near-test-macros = { path = "test-utils/test-macros" }
+near-time = { path = "core/time", version = "0.0.0"}
 near-undo-block = { path = "tools/undo-block" }
 near-dump-test-contract = { path = "tools/dump-test-contract" }
-near-vm-runner = { path = "runtime/near-vm-runner" }
+near-vm-runner = { path = "runtime/near-vm-runner", version = "0.0.0"}
 nix = "0.24"
 num-bigint = "0.3"
 num_cpus = "1.11"
@@ -362,7 +364,11 @@ wasm-encoder = "0.236"
 wasmparser-236 = { package = "wasmparser", version = "0.236" } # Exact version must not change without protocol change.
 wasmprinter = "0.236"
 wasm-smith = "0.236"
-wasmtime = { version = "45.0.0", default-features = false, features = [
+wasmtime-45 = { package = "wasmtime", version = "=45.0.0", default-features = false, features = [
+    "cranelift",
+    "winch",
+] }
+wasmtime-48 = { package = "wasmtime", version = "=48.0.12", default-features = false, features = [
     "cranelift",
     "winch",
 ] }
@@ -374,7 +380,7 @@ xz2 = "0.1.6"
 yansi = "0.5.1"
 zstd = { version = "0.14.3", features = ["zstdmt"] }
 
-stdx = { package = "near-stdx", path = "utils/stdx" }
+stdx = { package = "near-stdx", path = "utils/stdx", version = "0.0.0"}
 
 [patch.crates-io]
 protobuf = { git = "https://github.com/near/rust-protobuf.git", branch = "3.0.2-patch" }

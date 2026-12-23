@@ -38,6 +38,9 @@ near-epoch-manager.workspace = true
 near-store.workspace = true
 near-chain-primitives.workspace = true
 
+[dev-dependencies]
+tower-service.workspace = true
+
 [features]
 test_features = [
     "near-client/test_features",

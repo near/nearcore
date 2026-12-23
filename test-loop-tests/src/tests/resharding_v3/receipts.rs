@@ -116,9 +116,8 @@ fn check_promise_yield_receipts_exist_in_memtrie(
     assert_ne!(indices.len(), 0);
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_left_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -157,9 +156,8 @@ fn slow_test_resharding_v3_delayed_receipts_left_child() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_hash() {
     let code_hash =
         CryptoHash::hash_bytes(&near_test_contracts::backwards_compatible_rs_contract());
@@ -169,9 +167,8 @@ fn slow_test_resharding_v3_global_contract_by_hash() {
     );
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_global_contract_by_account_id() {
     test_resharding_v3_global_contract_base(
         GlobalContractIdentifier::AccountId("account4".parse().unwrap()),
@@ -235,9 +232,8 @@ fn test_resharding_v3_global_contract_base(
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_right_child() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -278,9 +274,8 @@ fn slow_test_resharding_v3_delayed_receipts_right_child() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -329,9 +324,8 @@ fn slow_test_resharding_v3_split_parent_buffered_receipts() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -390,9 +384,8 @@ fn slow_test_resharding_v3_buffered_receipts_towards_splitted_shard() {
 /// buffer contains receipts to the shard that was split. Bandwidth requests to the child where the
 /// receipts will be sent must include the receipts stored in outgoing buffer to the parent shard,
 /// otherwise there will be no bandwidth grants to send them.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -466,9 +459,8 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -509,9 +501,8 @@ fn slow_test_resharding_v3_outgoing_receipts_towards_splitted_shard() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_outgoing_receipts_from_splitted_shard() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -763,9 +754,8 @@ fn encode_base64(bytes: &[u8]) -> String {
     STANDARD_BASE64.encode(bytes)
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_resume() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -820,9 +810,8 @@ fn slow_test_resharding_v3_yield_resume() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_resume_with_id() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -895,9 +884,8 @@ fn slow_test_resharding_v3_yield_resume_with_id() {
     deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_yield_timeout() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -947,9 +935,8 @@ fn slow_test_resharding_v3_yield_timeout() {
 
 /// Check that adding a new promise yield after resharding in one child doesn't
 /// leave the other child's promise yield indices with a dangling trie value.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();
@@ -1020,9 +1007,8 @@ fn slow_test_resharding_v3_promise_yield_indices_gc_correctness() {
 
 /// Check that accumulating new delayed receipts after resharding in one child doesn't
 /// leave the other child's delayed receipts indices with a dangling trie value.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
-// TODO(spice-test): Assess if this test is relevant for spice and if yes fix it.
-#[cfg_attr(feature = "protocol_feature_spice", ignore)]
 fn slow_test_resharding_v3_delayed_receipts_gc_correctness() {
     init_test_logger();
     let initial_num_shards = get_base_shard_layout().num_shards();

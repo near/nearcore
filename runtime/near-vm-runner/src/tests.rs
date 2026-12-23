@@ -52,6 +52,19 @@ pub(crate) fn with_vm_variants(runner: impl Fn(VMKind) -> ()) {
     run(VMKind::Wasmtime);
 }
 
+#[cfg(feature = "wasmtime_vm")]
+#[test]
+fn loaded_module_weight_covers_the_retained_heap() {
+    let config = RuntimeConfigStore::new().get_config(PROTOCOL_VERSION).wasm_config.clone();
+    // Use the engine selected by this protocol config, not both engines with the same limits.
+    // Wasmtime48 without the limits of the newer protocol version is known to be too slow on some contracts.
+    if config.wasmtime_48_0_12 {
+        crate::wasmtime_48_runner::test_loaded_module_weight::check_loaded_module_weight(config);
+    } else {
+        crate::wasmtime_45_runner::test_loaded_module_weight::check_loaded_module_weight(config);
+    }
+}
+
 fn create_context(input: Vec<u8>) -> VMContext {
     VMContext {
         current_account_id: CURRENT_ACCOUNT_ID.parse().unwrap(),

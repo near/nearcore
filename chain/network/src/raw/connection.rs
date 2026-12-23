@@ -1,4 +1,4 @@
-use crate::config::SocketOptions;
+use crate::config::{DecodeMemoryLimits, SocketOptions};
 use crate::network_protocol::{
     Encoding, Handshake, HandshakeFailureReason, PartialEdgeInfo, PeerChainInfoV2, PeerIdOrHash,
     PeerMessage, PeerMessageFrames, Ping, Pong, RawRoutedMessage, T2MessageBody, TieredMessageBody,
@@ -275,7 +275,7 @@ impl Connection {
                 Ok((message, _timestamp)) => break message,
                 Err(RecvError::Parse(len)) if skipped < MAX_SKIPPED_FRAMES => {
                     skipped += 1;
-                    tracing::debug!(target: "network", %len, "dropping a non protobuf message, probably a borsh handshake");
+                    tracing::trace!(target: "network", %len, "dropping a non protobuf message, probably a borsh handshake");
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -417,7 +417,7 @@ impl Connection {
         msg: &crate::network_protocol::RoutedMessage,
     ) -> Option<RoutedMessage> {
         if !self.target_is_for_me(msg.target()) {
-            tracing::debug!(
+            tracing::trace!(
                 target: "network",
                 connection = ?&self,
                 body_variant = msg.body_variant(),
@@ -566,9 +566,10 @@ impl PeerStream {
         }
 
         self.buf.advance(4);
-        let msg = PeerMessage::deserialize_frames(&PeerMessageFrames::proto(
-            self.buf[..msg_length].to_vec(),
-        ));
+        let msg = PeerMessage::deserialize_frames(
+            &PeerMessageFrames::proto(self.buf[..msg_length].to_vec()),
+            &DecodeMemoryLimits::default(),
+        );
         self.buf.advance(msg_length);
 
         // make sure we can probably read the next message in one syscall next time
@@ -576,8 +577,9 @@ impl PeerStream {
         if max_len_after_next_read < 512 {
             self.buf.reserve(512 - max_len_after_next_read);
         }
-        msg.map(|(_, m)| {
-            tracing::debug!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
+        msg.map(|decoded| {
+            let m = decoded.msg;
+            tracing::trace!(target: "network", connection = ?&self, message = %&m, msg_length, "received peer message");
             (m, first_byte_time)
         })
         .map_err(|_| RecvError::Parse(msg_length))

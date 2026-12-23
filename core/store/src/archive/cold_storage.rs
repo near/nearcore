@@ -81,6 +81,10 @@ pub fn update_cold_db(
     let block_hash_vec = hot_store.get_or_err_for_cold(DBCol::BlockHeight, &height_key)?;
     let block_hash_key = block_hash_vec.as_slice();
 
+    // Check before reading any keys: under spice the final head can be ahead of execution, and the
+    // keys of the rows an apply writes, such as `ProcessedReceiptIds`, must not be read before it.
+    check_tracked_shards_applied(hot_store, tracked_shards, block_hash_key)?;
+
     let key_type_to_keys =
         get_keys_from_store(&hot_store, shard_layout, tracked_shards, &height_key, block_hash_key)?;
     let columns_to_update = DBCol::iter()
@@ -216,6 +220,23 @@ fn update_state_shard_uid_mapping(cold_db: &ColdDB, shard_layout: &ShardLayout) 
     update.commit();
 }
 
+/// Returns a `NotFound` error unless every tracked shard has `TrieChanges` for the block, which an
+/// apply writes in the same update as its other rows.
+fn check_tracked_shards_applied(
+    hot_store: &Store,
+    tracked_shards: &[ShardUId],
+    block_hash_key: &[u8],
+) -> io::Result<()> {
+    for tracked_shard in tracked_shards {
+        let key = join_two_keys(block_hash_key, &tracked_shard.to_bytes());
+        if !hot_store.exists(DBCol::TrieChanges, &key) {
+            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
+            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
+        }
+    }
+    Ok(())
+}
+
 // A specialized version of copy_from_store for the State column. Finds all the
 // State nodes that were inserted at given height by reading TrieChanges from
 // all shards and inserts them into the cold store. While `tracked_shards`
@@ -281,13 +302,7 @@ fn copy_state_from_store(
             }
         }
     }
-    for tracked_shard in tracked_shards {
-        if !copied_shards.contains(tracked_shard) {
-            let error_message = format!("TrieChanges for {tracked_shard} not present in hot store");
-            return Err(io::Error::new(io::ErrorKind::NotFound, error_message));
-        }
-    }
-    // We know that `copied_shards` includes all `tracked_shards`.
+    // `check_tracked_shards_applied` made sure `copied_shards` includes all `tracked_shards`.
     // Emit a warning if `copied_shards` contains any unexpected extra shards.
     if copied_shards.len() > tracked_shards.len() {
         tracing::warn!(target: "cold_store", ?copied_shards, ?tracked_shards, "copied state for shards while tracking");
@@ -574,22 +589,23 @@ fn get_keys_from_store(
                 DBKeyType::ReceiptHash => {
                     let mut receipt_ids = vec![];
                     for chunk in &chunks {
-                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> = store
-                            .get_ser(
-                                DBCol::ProcessedReceiptIds,
-                                &join_two_keys(&block_hash_key, &chunk.shard_id().to_le_bytes()),
-                            )
-                            .unwrap_or_default();
                         receipt_ids.extend(
                             chunk
                                 .prev_outgoing_receipts()
                                 .iter()
-                                .map(|r| r.get_hash().as_bytes().to_vec())
-                                .chain(
-                                    processed_receipts_metadata
-                                        .iter()
-                                        .map(|m| m.receipt_id().as_bytes().to_vec()),
-                                ),
+                                .map(|r| r.get_hash().as_bytes().to_vec()),
+                        );
+                    }
+                    // Read by shard id, not by stored chunk: spice applies a shard whose chunk
+                    // is invalid and has no stored body.
+                    for shard_id in shard_layout.shard_ids() {
+                        let key = join_two_keys(&block_hash_key, &shard_id.to_le_bytes());
+                        let processed_receipts_metadata: Vec<ProcessedReceiptMetadata> =
+                            store.get_ser(DBCol::ProcessedReceiptIds, &key).unwrap_or_default();
+                        receipt_ids.extend(
+                            processed_receipts_metadata
+                                .iter()
+                                .map(|m| m.receipt_id().as_bytes().to_vec()),
                         );
                     }
                     receipt_ids

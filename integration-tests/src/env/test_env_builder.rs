@@ -22,7 +22,6 @@ use near_epoch_manager::shard_tracker::ShardTracker;
 use near_epoch_manager::{EpochManager, EpochManagerHandle};
 use near_network::test_utils::MockPeerManagerAdapter;
 use near_parameters::RuntimeConfigStore;
-use near_primitives::epoch_info::RngSeed;
 use near_primitives::epoch_manager::{AllEpochConfigTestOverrides, EpochConfig, EpochConfigStore};
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{AccountId, ShardIndex};
@@ -31,7 +30,7 @@ use near_store::test_utils::create_test_store;
 use near_store::{NodeStorage, ShardUId, Store, StoreConfig, TrieConfig};
 use near_vm_runner::{ContractRuntimeCache, FilesystemContractRuntimeCache};
 use nearcore::NightshadeRuntime;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,9 +47,6 @@ pub struct TestEnvBuilder {
     epoch_managers: Option<Vec<Arc<EpochManagerHandle>>>,
     runtimes: Option<Vec<Arc<NightshadeRuntime>>>,
     network_adapters: Option<Vec<Arc<MockPeerManagerAdapter>>>,
-    // random seed to be inject in each client according to AccountId
-    // if not set, a default constant TEST_SEED will be injected
-    seeds: HashMap<AccountId, RngSeed>,
     enable_split_store: bool,
     save_trie_changes: bool,
     save_tx_outcomes: bool,
@@ -71,7 +67,6 @@ impl TestEnvBuilder {
     pub(crate) fn new(genesis_config: GenesisConfig) -> Self {
         let clients = Self::make_accounts(1);
         let validators = clients.clone();
-        let seeds: HashMap<AccountId, RngSeed> = HashMap::with_capacity(1);
         Self {
             clock: None,
             genesis_config,
@@ -85,7 +80,6 @@ impl TestEnvBuilder {
             epoch_managers: None,
             runtimes: None,
             network_adapters: None,
-            seeds,
             enable_split_store: false,
             save_trie_changes: true,
             save_tx_outcomes: true,
@@ -125,12 +119,6 @@ impl TestEnvBuilder {
     pub fn epoch_config_store(mut self, epoch_config_store: EpochConfigStore) -> Self {
         assert!(self.epoch_config_store.is_none(), "Cannot set epoch_config_store twice");
         self.epoch_config_store = Some(epoch_config_store);
-        self
-    }
-
-    /// Sets random seed for each client according to the provided HashMap.
-    pub fn clients_random_seeds(mut self, seeds: HashMap<AccountId, RngSeed>) -> Self {
-        self.seeds = seeds;
         self
     }
 
@@ -374,12 +362,6 @@ impl TestEnvBuilder {
         self
     }
 
-    /// Sets track_all_shards flag to true or false.
-    pub fn maybe_track_all_shards(mut self, track_all_shards: bool) -> Self {
-        self.track_all_shards = track_all_shards;
-        self
-    }
-
     /// Specifies custom NightshadeRuntime for each client.  This allows us to
     /// construct [`TestEnv`] with a custom implementation.
     pub fn runtimes(mut self, runtimes: Vec<Arc<NightshadeRuntime>>) -> Self {
@@ -483,7 +465,6 @@ impl TestEnvBuilder {
         let num_clients = client_accounts.len();
         let validators = self.validators;
         let num_validators = validators.len();
-        let seeds = self.seeds;
         let epoch_managers = self.epoch_managers.unwrap();
         let runtimes = self.runtimes.unwrap();
         let network_adapters = self.network_adapters.unwrap();
@@ -543,17 +524,12 @@ impl TestEnvBuilder {
         let (clients, chunk_validation_actors): (Vec<Client>, Vec<ChunkValidationActor>) =
             (0..num_clients)
                 .map(|i| {
-                    let account_id = client_accounts[i].clone();
                     let network_adapter = network_adapters[i].clone();
                     let partial_witness_adapter = partial_witness_adapters[i].clone();
                     let shards_manager_adapter = shards_manager_adapters[i].clone();
                     let epoch_manager = epoch_managers[i].clone();
                     let shard_tracker = shard_trackers[i].clone();
                     let runtime = runtimes[i].clone();
-                    let rng_seed = match seeds.get(&account_id) {
-                        Some(seed) => *seed,
-                        None => TEST_SEED,
-                    };
                     let tries = runtime.get_tries();
                     let make_snapshot_callback = Arc::new(move |
                         _min_chunk_prev_height,
@@ -587,7 +563,7 @@ impl TestEnvBuilder {
                         epoch_manager,
                         shard_tracker,
                         runtime,
-                        rng_seed,
+                        TEST_SEED,
                         self.enable_split_store,
                         self.save_tx_outcomes,
                         self.save_receipt_to_tx,
@@ -656,7 +632,6 @@ impl TestEnvBuilder {
                     .map(|(index, client)| (client, index))
                     .collect(),
             ),
-            seeds,
             enable_split_store: self.enable_split_store,
             save_tx_outcomes: self.save_tx_outcomes,
             save_receipt_to_tx: self.save_receipt_to_tx,

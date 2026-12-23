@@ -1,18 +1,41 @@
+use super::certification::{FinalHead, FinalHeadReader};
 use super::encode::{EncodedData, EncodedLengthTooLarge, encode};
-use super::policy::witness;
-use super::request::{RequestedItem, Requester, RequesterFault};
-use super::serve_cap::ServedBytes;
-use super::{CodedId, DATA_PARTS_RATIO, RequestedId, ServePolicies, SpiceData, producers_in_epoch};
+use super::request::{NonEmptyOrdinals, PartsInRange, RequestedItem, Requester, RequesterFault};
+use super::serve_budget::{Admission, BackgroundBudgets, Budget, Config};
+use super::serve_cap::{CapCheck, ServedBytes, ServedCode};
+use super::{
+    CodedId, ContractCodeId, DATA_PARTS_RATIO, ReceiptProofId, ServePolicies, SpiceData,
+    producers_in_epoch,
+};
 use crate::metrics;
 use itertools::Itertools as _;
+use near_async::time::Instant;
 use near_chain::Error;
 use near_epoch_manager::EpochManagerAdapter;
+use near_primitives::block_header::BlockHeader;
 use near_primitives::reed_solomon::ReedSolomonEncoderCache;
+use near_primitives::shard_layout::ShardUId;
 use near_primitives::spice::partial_data::{SpiceDataCommitment, SpiceDataPart};
-use near_primitives::types::AccountId;
+use near_primitives::stateless_validation::contract_distribution::CodeHash;
+use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashSet;
+use std::iter;
 use std::sync::Arc;
+
+/// Contract code, as a metric label.
+const CODE_KIND: &str = "contract_code";
+
+/// How many heights below the lowest uncertified height an item is still served on `Priority`.
+/// Unmeasured.
+pub(super) const PRIORITY_HEIGHTS_BELOW_CUTOFF: BlockHeight = 8;
+
+impl FinalHead {
+    /// The lowest block height whose items are served on `Priority`.
+    fn lowest_priority_height(&self) -> BlockHeight {
+        self.lowest_uncertified.saturating_sub(PRIORITY_HEIGHTS_BELOW_CUTOFF)
+    }
+}
 
 /// A producer's push of data it produced: its own part, for every recipient.
 pub(crate) struct Push {
@@ -27,14 +50,36 @@ pub(crate) struct Push {
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum ServeOutcome {
-    /// The requested parts, encoded under `commitment`.
-    Served { commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
+    /// The requested data.
+    Served(ServedData),
     /// This node has not stored the item's data.
     NotStored,
+    /// This node does not serve the item to the requester: every background budget the request
+    /// may draw on is spent, the unverified one and, for a request the demoted budget is for,
+    /// that one too.
+    Refused,
+}
+
+/// Data this node serves for one requested item, of the kind its id names.
+#[derive(Debug)]
+pub(crate) enum ServedData {
+    /// The requested parts of `item`, encoded under `commitment`.
+    Coded { item: ServedCodedItem, commitment: SpiceDataCommitment, parts: Vec<SpiceDataPart> },
+    /// The whole contract code `id` names.
+    Code { id: ContractCodeId, bytes: Box<[u8]> },
+}
+
+/// The coded item an answer serves, with what the answer carries besides its parts.
+#[derive(Debug)]
+pub(crate) enum ServedCodedItem {
+    /// The receipt proof the id names.
+    ReceiptProof(ReceiptProofId),
+    /// The witness of `chunk`, with the contract code `chunk` accessed, which this node serves.
+    Witness { chunk: SpiceChunkId, accesses: HashSet<CodeHash> },
 }
 
 /// Why serving one requested item failed: a requester fault, a read on this node failed, or the
-/// stored data is longer than any commitment for it may claim.
+/// stored coded data is longer than any commitment for it may claim.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ServeError {
     #[error("requester fault: {0}")]
@@ -54,6 +99,14 @@ pub(crate) enum PushError {
     DataTooLarge(#[from] EncodedLengthTooLarge),
 }
 
+/// How a request is served.
+enum Lane<Grant> {
+    /// Entitled to `Priority` and within its requester's serve cap, charged with `Grant`.
+    Priority(Grant),
+    /// Any other request, admitted by the background budget it is charged to.
+    Background(Admission),
+}
+
 /// Computes the parts this node sends for the data it produces: its own part for a push,
 /// the requested parts for a pull. Encodes the data on each call.
 pub(crate) struct SpiceDataServer {
@@ -61,12 +114,16 @@ pub(crate) struct SpiceDataServer {
     chain_store: ChainStoreAdapter,
     epoch_manager: Arc<dyn EpochManagerAdapter>,
     policies: ServePolicies,
-    /// Charged for pulls by verified requesters; records below the lowest uncertified height are
-    /// dropped.
+    /// Charged for coded data served on `Priority`.
     served_bytes: ServedBytes,
-    /// Bytes asked for by requests over the cap.
-    #[cfg(test)]
-    over_cap_requested_bytes: u64,
+    /// Charged for contract code served on `Priority`.
+    served_code: ServedCode,
+    /// Charged for requests on the background lane. Each [`Self::requested_parts`] call admits at
+    /// most one request and charges or drops its admission before it returns, so a budget
+    /// overspends by at most one answer.
+    background: BackgroundBudgets,
+    /// Read for every verified request.
+    final_heads: FinalHeadReader,
 }
 
 impl SpiceDataServer {
@@ -74,6 +131,7 @@ impl SpiceDataServer {
         chain_store: ChainStoreAdapter,
         epoch_manager: Arc<dyn EpochManagerAdapter>,
         policies: ServePolicies,
+        config: Config,
     ) -> Self {
         Self {
             encoders: ReedSolomonEncoderCache::new(DATA_PARTS_RATIO),
@@ -81,8 +139,9 @@ impl SpiceDataServer {
             epoch_manager,
             policies,
             served_bytes: ServedBytes::default(),
-            #[cfg(test)]
-            over_cap_requested_bytes: 0,
+            served_code: ServedCode::default(),
+            background: BackgroundBudgets::new(config),
+            final_heads: FinalHeadReader::default(),
         }
     }
 
@@ -114,71 +173,212 @@ impl SpiceDataServer {
         Ok(Push { recipients, commitment, part: parts.swap_remove(own_ordinal) })
     }
 
-    /// The requested parts of `item`, re-encoded from the stored data. A verified requester is
-    /// charged for the parts it gets, until a request would take it past its cap for the item;
-    /// that request is counted and served as an unverified one.
-    // TODO(spice-data-distribution): Bound the outbound bytes per (data_id, requester) for
-    // requests past the serve cap and from unverified requesters.
+    /// What `me` sends for `item` at `now`: the requested parts of coded data, re-encoded from the
+    /// stored data, or the whole contract code. The checks run cheapest first, and nothing is
+    /// charged before the data is read.
     pub(crate) fn requested_parts(
         &mut self,
         me: &AccountId,
         requester: &Requester,
         item: &RequestedItem,
+        now: Instant,
     ) -> Result<ServeOutcome, ServeError> {
-        let (requested_id, ordinals) = (item.id(), item.ordinals());
-        let id = &requested_id.data_id();
-        let producing_chunk = requested_id.producing_chunk();
-        let header = self.chain_store.get_block_header(&producing_chunk.block_hash)?;
+        match item {
+            RequestedItem::Coded { id, ordinals } => {
+                self.serve_coded(me, requester, id, ordinals, now)
+            }
+            RequestedItem::ContractCode(id) => self.serve_blob(me, requester, id, now),
+        }
+    }
+
+    /// The parts with `ordinals` of `id`, on the lane [`Self::lane`] gives, where the item is for a
+    /// validator of its block's epoch or the next. An entitled requester is charged for the parts
+    /// it gets, until a request would take it past its cap for the item; that request is counted
+    /// and draws on the demoted budget, then on the unverified one. A request on the background
+    /// lane is served while a budget it draws on is not spent, and charged to that budget the
+    /// larger of the bytes it gets and the item's encoded length.
+    fn serve_coded(
+        &mut self,
+        me: &AccountId,
+        requester: &Requester,
+        coded_id: &CodedId,
+        ordinals: &NonEmptyOrdinals,
+        now: Instant,
+    ) -> Result<ServeOutcome, ServeError> {
+        let chunk = self.serving_chunk(me, coded_id.producing_chunk(), coded_id.shard_ids())?;
+        let requested = PartsInRange::coded(ordinals, chunk.producers as u64)?;
+        let height = chunk.header.height();
+        let kind = coded_id.kind();
+        // TODO(spice-data-distribution): serve a validator that is not a recipient of the item on
+        // `Background`, once `Priority` work runs ahead of it.
+        let Some(lane) = self.lane(
+            requester,
+            coded_id,
+            kind,
+            &chunk.header,
+            now,
+            |server, account| server.validates_block_epochs(&chunk.header, account),
+            |server, account, final_head| {
+                server.served_bytes.check(
+                    height,
+                    coded_id,
+                    account,
+                    requested,
+                    final_head.lowest_priority_height(),
+                )
+            },
+        )?
+        else {
+            return Ok(ServeOutcome::Refused);
+        };
+        let Some(data) = self.policies.stored_data(coded_id) else {
+            return Ok(ServeOutcome::NotStored);
+        };
+        let item = match &data {
+            SpiceData::ReceiptProof(proof) => ServedCodedItem::ReceiptProof(
+                ReceiptProofId::from_shard_proof(*coded_id.block_hash(), &proof.1),
+            ),
+            SpiceData::StateWitness(witness) => ServedCodedItem::Witness {
+                chunk: witness.chunk_id().clone(),
+                accesses: witness.contract_accesses().iter().cloned().collect(),
+            },
+        };
+        let EncodedData { commitment, parts } =
+            encode(&self.encoders.entry(chunk.producers), coded_id, &data)?;
+        let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
+        let parts: Vec<_> =
+            parts.into_iter().filter(|part| ordinals.as_set().contains(&part.part_ord)).collect();
+        match lane {
+            Lane::Priority(grant) => self.served_bytes.charge(grant, part_length),
+            Lane::Background(admission) => {
+                // Every answer costs a full encode, so it is charged at least the encoded length.
+                let bytes = (parts.len() as u64 * part_length).max(commitment.encoded_length);
+                self.background.charge(admission, bytes);
+            }
+        }
+        Ok(ServeOutcome::Served(ServedData::Coded { item, commitment, parts }))
+    }
+
+    /// The contract code `id` names, on the lane [`Self::lane`] gives, where the code is for a
+    /// recipient of the claimed chunk. An entitled requester is charged for each copy it gets,
+    /// until a request would take it past its cap for the code; that request is counted and draws
+    /// on the demoted budget, then on the unverified one. A request on the background lane is
+    /// served while a budget it draws on is not spent, and charged the code's length.
+    fn serve_blob(
+        &mut self,
+        me: &AccountId,
+        requester: &Requester,
+        id: &ContractCodeId,
+        now: Instant,
+    ) -> Result<ServeOutcome, ServeError> {
+        let chunk = self.serving_chunk(me, &id.chunk, iter::once(id.chunk.shard_id))?;
+        let Some(lane) = self.lane(
+            requester,
+            id,
+            CODE_KIND,
+            &chunk.header,
+            now,
+            |server, account| {
+                server.policies.is_code_recipient(&chunk.header, id.chunk.shard_id, account)
+            },
+            |server, account, final_head| {
+                server.served_code.check(&id.code_hash, account, final_head)
+            },
+        )?
+        else {
+            return Ok(ServeOutcome::Refused);
+        };
+        let Some(bytes) = self.policies.stored_code(&id.chunk, chunk.shard_uid, &id.code_hash)?
+        else {
+            return Ok(ServeOutcome::NotStored);
+        };
+        let length = bytes.len() as u64;
+        match lane {
+            Lane::Priority(grant) => self.served_code.charge(grant, length),
+            Lane::Background(admission) => self.background.charge(admission, length),
+        }
+        Ok(ServeOutcome::Served(ServedData::Code { id: id.clone(), bytes }))
+    }
+
+    /// How `requester`'s request for item `id`, of `kind` and of `header`'s block, is served at
+    /// `now`, or `None` if every background budget it may draw on is spent. A verified requester
+    /// is on `Priority` if the block is of the final head's epoch window, `is_for` says the item
+    /// is for it, the block is at or above the final head's lowest `Priority` height,
+    /// [`PRIORITY_HEIGHTS_BELOW_CUTOFF`] heights below the lowest uncertified height, and
+    /// `check_cap` finds the request within its serve cap. Below that height or over the cap it
+    /// draws on the demoted budget first. Every other request draws on the unverified budget.
+    fn lane<Grant>(
+        &mut self,
+        requester: &Requester,
+        id: &dyn std::fmt::Debug,
+        kind: &'static str,
+        header: &BlockHeader,
+        now: Instant,
+        is_for: impl FnOnce(&Self, &AccountId) -> Result<bool, Error>,
+        check_cap: impl FnOnce(&Self, &AccountId, &FinalHead) -> CapCheck<Grant>,
+    ) -> Result<Option<Lane<Grant>>, Error> {
+        let budget = match requester {
+            Requester::Unverified(_) => Budget::Unverified,
+            Requester::Verified(account) => {
+                let final_head = self.final_heads.read(&self.chain_store)?;
+                if !final_head.in_epoch_window(header) || !is_for(self, account)? {
+                    Budget::Unverified
+                } else if header.height() < final_head.lowest_priority_height() {
+                    tracing::debug!(target: "spice_data_distribution", ?id, ?requester, height = header.height(), "request below the lowest priority height");
+                    Budget::Demoted
+                } else {
+                    match check_cap(self, account, &final_head) {
+                        CapCheck::Within(grant) => return Ok(Some(Lane::Priority(grant))),
+                        CapCheck::Over { cost } => {
+                            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
+                            metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
+                                .with_label_values(&[kind])
+                                .inc_by(cost);
+                            Budget::Demoted
+                        }
+                    }
+                }
+            }
+        };
+        Ok(self.background.admit(budget, kind, now).map(Lane::Background))
+    }
+
+    /// Whether `account` is a validator of `header`'s epoch or of the next one.
+    fn validates_block_epochs(
+        &self,
+        header: &BlockHeader,
+        account: &AccountId,
+    ) -> Result<bool, Error> {
+        for epoch_id in [header.epoch_id(), header.next_epoch_id()] {
+            if self.epoch_manager.get_epoch_info(epoch_id)?.account_is_validator(account) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `chunk` as `me` serves it, if `shard_ids` are of the chunk's layout and `me` is one of the
+    /// chunk's producers.
+    fn serving_chunk(
+        &self,
+        me: &AccountId,
+        chunk: &SpiceChunkId,
+        mut shard_ids: impl Iterator<Item = ShardId>,
+    ) -> Result<ServingChunk, ServeError> {
+        let header = self.chain_store.get_block_header(&chunk.block_hash)?;
         let shard_layout =
             self.epoch_manager.get_shard_layout(header.epoch_id()).map_err(Error::from)?;
-        if !requested_id.shard_ids().all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
+        if !shard_ids.all(|shard_id| shard_layout.shard_ids().contains(&shard_id)) {
             return Err(RequesterFault::UnknownShard.into());
         }
         let epoch_info =
             self.epoch_manager.get_epoch_info(header.epoch_id()).map_err(Error::from)?;
-        let producers = producers_in_epoch(&epoch_info, &shard_layout, producing_chunk)?;
+        let producers = producers_in_epoch(&epoch_info, &shard_layout, chunk)?;
         if !producers.contains(me) {
             return Err(RequesterFault::NotAProducer.into());
         }
-        let requested = item.parts_in_range(producers.len() as u64)?;
-        let height = header.height();
-        let over_cap = match requester {
-            Requester::Verified(account) => {
-                self.served_bytes.over_cap(height, id, account, requested)
-            }
-            Requester::Unverified(_) => None,
-        };
-        if let Some(cost) = over_cap {
-            tracing::debug!(target: "spice_data_distribution", ?id, ?requester, cost, "request over the serve cap");
-            metrics::SPICE_DATA_SERVE_OVER_CAP_REQUESTED_BYTES
-                .with_label_values(&[id.kind()])
-                .inc_by(cost);
-            #[cfg(test)]
-            {
-                self.over_cap_requested_bytes += cost;
-            }
-        }
-        let RequestedId::Coded(coded_id) = requested_id;
-        let Some(data) = self.policies.stored_data(coded_id) else {
-            return Ok(ServeOutcome::NotStored);
-        };
-        let EncodedData { commitment, parts } =
-            encode(&self.encoders.entry(producers.len()), coded_id, &data)?;
-        let part_length = parts.first().expect("the producer set is not empty").part.len() as u64;
-        let parts: Vec<_> =
-            parts.into_iter().filter(|part| ordinals.contains(&part.part_ord)).collect();
-        if let (Requester::Verified(account), None) = (requester, over_cap) {
-            let lowest_uncertified = witness::lowest_needed_height(&self.chain_store)?;
-            self.served_bytes.charge(
-                height,
-                id,
-                account,
-                requested,
-                part_length,
-                lowest_uncertified,
-            );
-        }
-        Ok(ServeOutcome::Served { commitment, parts })
+        let shard_uid = ShardUId::from_shard_id_and_layout(chunk.shard_id, &shard_layout);
+        Ok(ServingChunk { header, producers: producers.len(), shard_uid })
     }
 
     #[cfg(test)]
@@ -187,7 +387,16 @@ impl SpiceDataServer {
     }
 
     #[cfg(test)]
-    pub(super) fn over_cap_requested_bytes(&self) -> u64 {
-        self.over_cap_requested_bytes
+    pub(super) fn served_code(&self) -> &ServedCode {
+        &self.served_code
     }
+}
+
+/// The chunk that produces a requested item, as one of its producers sees it.
+struct ServingChunk {
+    header: Arc<BlockHeader>,
+    /// The number of the chunk's producers, one per part of coded data.
+    producers: usize,
+    /// The chunk's shard in its epoch's layout.
+    shard_uid: ShardUId,
 }

@@ -436,13 +436,13 @@
         "type": "string"
       },
       "AccountWithPublicKey": {
-        "description": "Account ID with its public key.",
+        "description": "Account ID with one of its keys, named by public key or by handle.",
         "properties": {
           "account_id": {
             "$ref": "#/components/schemas/AccountId"
           },
           "public_key": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         "required": [
@@ -7616,6 +7616,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_element_segment_entries_per_contract": {
+            "description": "If present, stores the maximum sum of entries across all element\nsegments in a contract. Repeated and overlapping entries are counted\nindividually.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_element_segments_per_contract": {
+            "description": "If present, stores max number of element segments in a contract,\nincluding empty segments.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_elements_per_contract_table": {
             "description": "If present, stores max number of elements in a single contract's table",
             "format": "uint",
@@ -7968,6 +7986,10 @@
           }
         ],
         "title": "MissingTrieValueContext"
+      },
+      "MlDsa65PublicKeyHandle": {
+        "title": "MlDsa65PublicKeyHandle",
+        "type": "string"
       },
       "MutableConfigValue": {
         "title": "MutableConfigValue",
@@ -8493,6 +8515,16 @@
             "const": "TooManyGlobals",
             "description": "Contract declares too many entries in the wasm global section.",
             "type": "string"
+          },
+          {
+            "const": "TooManyElementSegmentEntries",
+            "description": "Contract declares too many entries across all wasm element segments.",
+            "type": "string"
+          },
+          {
+            "const": "TooManyElementSegments",
+            "description": "Contract declares too many wasm element segments.",
+            "type": "string"
           }
         ],
         "title": "PrepareError"
@@ -8512,6 +8544,11 @@
       },
       "PublicKeyHandle": {
         "title": "PublicKeyHandle",
+        "type": "string"
+      },
+      "PublicKeyOrHandle": {
+        "description": "A public key, or its handle as listed by `view_access_key_list`, e.g. `ml-dsa-65-hash:...`.",
+        "title": "PublicKeyOrHandle",
         "type": "string"
       },
       "RawStateInit": {
@@ -11315,7 +11352,7 @@
                 "$ref": "#/components/schemas/BlockId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11335,7 +11372,7 @@
                 "$ref": "#/components/schemas/Finality"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               }
             },
             "required": [
@@ -11352,7 +11389,7 @@
                 "$ref": "#/components/schemas/AccountId"
               },
               "public_key": {
-                "$ref": "#/components/schemas/PublicKey"
+                "$ref": "#/components/schemas/PublicKeyOrHandle"
               },
               "sync_checkpoint": {
                 "$ref": "#/components/schemas/SyncCheckpoint"
@@ -14261,6 +14298,24 @@
             ],
             "title": "V1",
             "type": "object"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ValidatorStakeViewV2"
+              }
+            ],
+            "properties": {
+              "validator_stake_struct_version": {
+                "const": "V2",
+                "type": "string"
+              }
+            },
+            "required": [
+              "validator_stake_struct_version"
+            ],
+            "title": "V2",
+            "type": "object"
           }
         ],
         "title": "ValidatorStakeView"
@@ -14283,6 +14338,35 @@
           "stake"
         ],
         "title": "ValidatorStakeViewV1",
+        "type": "object"
+      },
+      "ValidatorStakeViewV2": {
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountId"
+          },
+          "pq_key_hash": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MlDsa65PublicKeyHandle"
+              }
+            ],
+            "description": "Hash of the validator's ML-DSA-65 public key."
+          },
+          "public_key": {
+            "$ref": "#/components/schemas/PublicKey"
+          },
+          "stake": {
+            "$ref": "#/components/schemas/NearToken"
+          }
+        },
+        "required": [
+          "account_id",
+          "public_key",
+          "stake",
+          "pq_key_hash"
+        ],
+        "title": "ValidatorStakeViewV2",
         "type": "object"
       },
       "ValidatorStakeViews": {
@@ -15723,7 +15807,7 @@
           "name": "public_key",
           "required": false,
           "schema": {
-            "$ref": "#/components/schemas/PublicKey"
+            "$ref": "#/components/schemas/PublicKeyOrHandle"
           }
         },
         {

@@ -1,0 +1,46 @@
+.congestion-control-view {
+    padding: 10px;
+
+    .explanation {
+        color: black;
+    }
+
+    h2 {
+        margin-top: 20px;
+    }
+
+    table.blocks-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 10px;
+    }
+
+    table.blocks-table,
+    table.blocks-table th,
+    table.blocks-table td {
+        border: 1px solid black;
+    }
+
+    table.blocks-table th {
+        text-align: center;
+        vertical-align: middle;
+        padding: 8px;
+        background-color: lightgrey;
+    }
+
+    table.blocks-table td {
+        text-align: left;
+        padding: 8px;
+        vertical-align: middle;
+    }
+
+    .block-height {
+        background-color: lightgray;
+        font-weight: bold;
+    }
+
+    .not-available {
+        font-style: italic;
+        color: lightgray;
+    }
+}

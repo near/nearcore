@@ -23,8 +23,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_garbage_collection() {
     init_test_logger();
 
@@ -46,8 +45,7 @@ fn test_spice_garbage_collection() {
 /// The chunk executor of the RPC node falls further behind consensus than the epochs GC keeps. GC
 /// must not pass the blocks it has yet to apply, nor the epochs behind them, which hold the base
 /// blocks of their transactions.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_gc_waits_for_lagging_executor() {
     init_test_logger();
 
@@ -140,8 +138,7 @@ fn test_spice_gc_waits_for_lagging_executor() {
 }
 
 // TODO(spice-resharding): Add a test for witness GC during resharding.
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_garbage_collection_witnesses() {
     init_test_logger();
 
@@ -216,8 +213,7 @@ fn assert_witness_gc_invariant(node: &TestLoopNode, tracked_shards: &[ShardId]) 
     }
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_chunk_certifying_block_index_is_collected_with_its_block() {
     init_test_logger();
 
@@ -247,8 +243,7 @@ fn test_spice_chunk_certifying_block_index_is_collected_with_its_block() {
     assert!(indexed_chunks > 0, "expected the index to hold chunks of retained blocks");
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
     init_test_logger();
 
@@ -286,8 +281,7 @@ fn test_spice_outcome_ids_of_missing_chunks_are_collected() {
     assert_eq!(outcome_blocks, executed_blocks);
 }
 
-#[test]
-#[cfg_attr(not(feature = "protocol_feature_spice"), ignore)]
+#[spice_only_test]
 fn test_spice_invalid_chunks_are_collected() {
     init_test_logger();
 

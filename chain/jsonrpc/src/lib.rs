@@ -6,7 +6,7 @@ use axum::extract::{Json, Path, Query as AxumQuery, State};
 use axum::http::HeaderValue;
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::instrumentation::all_actor_instrumentations_view;
@@ -118,12 +118,11 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod api;
@@ -202,10 +201,6 @@ pub struct RpcConfig {
     /// Maximum concurrent indexer block requests.
     #[serde(default = "default_indexer_max_concurrent_requests")]
     pub indexer_max_concurrent_requests: usize,
-    // For node developers only: if specified, the HTML files used to serve the debug pages will
-    // be read from this directory, instead of the contents compiled into the binary. This allows
-    // for quick iterative development.
-    pub experimental_debug_pages_src_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharded_rpc: Option<ShardedRpcConfig>,
 }
@@ -221,7 +216,6 @@ impl Default for RpcConfig {
             enable_debug_rpc: false,
             enable_indexer_rpc: false,
             indexer_max_concurrent_requests: default_indexer_max_concurrent_requests(),
-            experimental_debug_pages_src_path: None,
             sharded_rpc: None,
         }
     }
@@ -555,7 +549,6 @@ struct JsonRpcHandler {
     genesis_config: GenesisConfig,
     enable_debug_rpc: bool,
     enable_indexer_rpc: bool,
-    debug_pages_src_path: Option<PathBuf>,
     entity_debug_handler: Arc<dyn EntityDebugHandler>,
     block_notification_watcher: tokio::sync::watch::Receiver<Option<BlockNotificationMessage>>,
     pool: Arc<RwLock<ShardedRpcPool>>,
@@ -2738,18 +2731,6 @@ impl JsonRpcHandler {
         Ok(validators)
     }
 
-    /// If experimental_debug_pages_src_path config is set, reads the html file from that
-    /// directory. Otherwise, returns None.
-    fn read_html_file_override(&self, html_file: &'static str) -> Option<String> {
-        if let Some(directory) = &self.debug_pages_src_path {
-            let path = directory.join(html_file);
-            return Some(std::fs::read_to_string(path.clone()).unwrap_or_else(|err| {
-                format!("Could not load path {}: {:?}", path.display(), err)
-            }));
-        }
-        None
-    }
-
     /// Returns the future windows for maintenance in current epoch for the specified account
     /// In the maintenance windows, the node will not be block producer or chunk producer
     async fn maintenance_windows(
@@ -3174,61 +3155,17 @@ async fn client_config_handler(State(handler): State<Arc<JsonRpcHandler>>) -> Re
 }
 
 fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
-    if cors_allowed_origins == ["*".to_string()] {
+    if cors_allowed_origins.iter().any(|origin| origin == "*") {
         return CorsLayer::permissive();
     }
-    let mut cors = CorsLayer::new();
-    for origin in cors_allowed_origins {
-        cors = cors.allow_origin(origin.parse::<HeaderValue>().unwrap());
-    }
-    cors.allow_methods([Method::GET, Method::POST])
+    // `CorsLayer::allow_origin` replaces the allowed origins rather than adding to them, so all of
+    // them have to be passed in a single call.
+    let origins = cors_allowed_origins.iter().map(|origin| origin.parse::<HeaderValue>().unwrap());
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([AUTHORIZATION, ACCEPT, CONTENT_TYPE])
         .max_age(std::time::Duration::from_hours(1))
-}
-
-macro_rules! debug_page_string {
-    ($html_file: literal, $handler: expr) => {
-        $handler
-            .read_html_file_override($html_file)
-            .unwrap_or_else(|| include_str!(concat!("../res/", $html_file)).to_string())
-    };
-}
-
-async fn debug_html(State(handler): State<Arc<JsonRpcHandler>>) -> Html<String> {
-    Html(debug_page_string!("debug.html", handler))
-}
-
-async fn display_debug_html(
-    State(handler): State<Arc<JsonRpcHandler>>,
-    Path(page_name): Path<String>,
-) -> Response {
-    let content = match page_name.as_str() {
-        "last_blocks" => Some(debug_page_string!("last_blocks.html", handler)),
-        "last_blocks.css" => Some(debug_page_string!("last_blocks.css", handler)),
-        "last_blocks.js" => Some(debug_page_string!("last_blocks.js", handler)),
-        "network_info" => Some(debug_page_string!("network_info.html", handler)),
-        "network_info.css" => Some(debug_page_string!("network_info.css", handler)),
-        "network_info.js" => Some(debug_page_string!("network_info.js", handler)),
-        "tier1_network_info" => Some(debug_page_string!("tier1_network_info.html", handler)),
-        "epoch_info" => Some(debug_page_string!("epoch_info.html", handler)),
-        "epoch_info.css" => Some(debug_page_string!("epoch_info.css", handler)),
-        "chain_n_chunk_info" => Some(debug_page_string!("chain_n_chunk_info.html", handler)),
-        "chain_n_chunk_info.css" => Some(debug_page_string!("chain_n_chunk_info.css", handler)),
-        "sync" => Some(debug_page_string!("sync.html", handler)),
-        "sync.css" => Some(debug_page_string!("sync.css", handler)),
-        "validator" => Some(debug_page_string!("validator.html", handler)),
-        "validator.css" => Some(debug_page_string!("validator.css", handler)),
-        "split_store" => Some(debug_page_string!("split_store.html", handler)),
-        "congestion_control" => Some(debug_page_string!("congestion_control.html", handler)),
-        "congestion_control.css" => Some(debug_page_string!("congestion_control.css", handler)),
-        "congestion_control.js" => Some(debug_page_string!("congestion_control.js", handler)),
-        _ => None,
-    };
-
-    match content {
-        Some(content) => Html(content).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
 }
 
 /// Creates the axum Router for JSON-RPC server without starting it.
@@ -3257,7 +3194,6 @@ pub fn create_jsonrpc_app(
         enable_debug_rpc,
         enable_indexer_rpc,
         indexer_max_concurrent_requests,
-        experimental_debug_pages_src_path: debug_pages_src_path,
         ..
     } = config;
 
@@ -3273,7 +3209,6 @@ pub fn create_jsonrpc_app(
         genesis_config,
         enable_debug_rpc,
         enable_indexer_rpc,
-        debug_pages_src_path: debug_pages_src_path.map(Into::into),
         entity_debug_handler,
         gc_sender,
         adversarial_mode,
@@ -3303,9 +3238,7 @@ pub fn create_jsonrpc_app(
             .route("/debug/api/epoch_info_light/{epoch_id}", get(debug_epoch_info_light_handler))
             .route("/debug/api/instrumented_threads", get(debug_instrumented_threads_handler))
             .route("/debug/api/{*api_path}", get(debug_handler))
-            .route("/debug/client_config", get(client_config_handler))
-            .route("/debug", get(debug_html))
-            .route("/debug/pages/{page}", get(display_debug_html));
+            .route("/debug/client_config", get(client_config_handler));
     }
 
     app.layer(get_cors(&cors_allowed_origins))
@@ -3433,5 +3366,60 @@ fn tx_execution_status_meets_expectations(
             [TxExecutionStatus::Executed, TxExecutionStatus::Final].contains(actual)
         }
         TxExecutionStatus::Final => actual == &TxExecutionStatus::Final,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_cors;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use axum::routing::post;
+    use futures::executor::block_on;
+    use std::future::poll_fn;
+    use tower_service::Service;
+
+    /// Sends a CORS preflight request from `origin` and returns the allowed origin from the response.
+    fn preflight_allowed_origin(cors_allowed_origins: &[&str], origin: &str) -> Option<String> {
+        let cors_allowed_origins: Vec<String> =
+            cors_allowed_origins.iter().map(|origin| origin.to_string()).collect();
+        // `Router` is a `Service` for every body type, so pick one to make the calls unambiguous.
+        let mut service = Router::new()
+            .route("/", post(|| async {}))
+            .layer(get_cors(&cors_allowed_origins))
+            .into_service::<Body>();
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = block_on(async {
+            poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            service.call(request).await.unwrap()
+        });
+        let allowed_origin = response.headers().get("access-control-allow-origin")?;
+        Some(allowed_origin.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn cors_allows_every_configured_origin() {
+        let allowed = ["https://a.example", "https://b.example"];
+        for origin in allowed {
+            assert_eq!(preflight_allowed_origin(&allowed, origin).as_deref(), Some(origin));
+        }
+        assert_eq!(preflight_allowed_origin(&allowed, "https://c.example"), None);
+    }
+
+    #[test]
+    fn cors_wildcard_allows_any_origin() {
+        for allowed in [&["*"][..], &["https://a.example", "*"]] {
+            assert_eq!(
+                preflight_allowed_origin(allowed, "https://c.example").as_deref(),
+                Some("*")
+            );
+        }
     }
 }

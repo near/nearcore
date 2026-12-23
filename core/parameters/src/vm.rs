@@ -195,6 +195,15 @@ pub struct LimitConfig {
     /// section) a contract may declare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_globals_per_contract: Option<u64>,
+    /// If present, stores the maximum sum of entries across all element
+    /// segments in a contract. Repeated and overlapping entries are counted
+    /// individually.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segment_entries_per_contract: Option<u64>,
+    /// If present, stores max number of element segments in a contract,
+    /// including empty segments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_element_segments_per_contract: Option<u64>,
     /// Number of blocks after which a yielded promise times out.
     pub yield_timeout_length_in_blocks: u64,
     /// Maximum number of bytes for payload passed over a yield resume.
@@ -238,6 +247,9 @@ pub struct Config {
     /// zero-gas nop) when a compiled module fails to load at
     /// `Module::deserialize`.
     pub fix_contract_loading_error: bool,
+
+    /// Use Wasmtime 48.0.12 instead of the older Wasmtime 45 engine.
+    pub wasmtime_48_0_12: bool,
 
     /// Enable the `UniversalAccounts` protocol feature, which makes `0u` ids
     /// implicit so a transfer can fund one before its state init is applied.

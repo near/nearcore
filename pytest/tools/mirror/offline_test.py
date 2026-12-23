@@ -437,8 +437,8 @@ class MlDsa65Test(MirrorTestCase):
         assert gas_mapped.pk in pq, \
             f'mapped ML-DSA-65 gas key {gas_mapped.pk} missing, ' \
             f'got {sorted(pq)}'
-        # view_gas_key_nonces takes a full pubkey, not the handle state stores,
-        # so this queries the mapped key the way the mirror itself does.
+        # Queries the mapped key by its full pubkey, the way the mirror itself
+        # does.
         nonces = mirror_utils.get_gas_key_nonces(node, 'test0',
                                                  gas_mapped.full_pk)
         assert nonces is not None, \

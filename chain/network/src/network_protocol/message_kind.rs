@@ -8,13 +8,24 @@ use super::{
     MAX_HUGE_MESSAGE_SIZE, MAX_LARGE_MESSAGE_SIZE, MAX_MEDIUM_MESSAGE_SIZE, MAX_SMALL_MESSAGE_SIZE,
     PeerMessage, T1MessageBody, T2MessageBody, TieredMessageBody,
 };
+use crate::config::DecodeMemoryLimits;
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_schema_checker_lib::ProtocolSchema;
 
 /// Kind of a `PeerMessage`.
 #[derive(
-    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    ProtocolSchema,
+    strum::IntoStaticStr,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum PeerMessageKind {
@@ -59,8 +70,18 @@ pub enum TieredMessageKind {
 
 /// Kind of a `T1MessageBody`. Discriminants match the ones of `T1MessageBody`.
 #[derive(
-    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    ProtocolSchema,
+    strum::IntoStaticStr,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T1MessageKind {
@@ -77,16 +98,29 @@ pub enum T1MessageKind {
     SpiceChunkEndorsement = 10,
     SpiceDataRequest = 11,
     SpiceChunkContractAccesses = 12,
-    SpiceContractCodeRequest = 13,
-    SpiceContractCodeResponse = 14,
     VersionedPartialEncodedStateWitness = 15,
     VersionedPartialEncodedStateWitnessForward = 16,
 }
 
 /// Kind of a `T2MessageBody`. Discriminants match the ones of `T2MessageBody`.
+///
+/// `StatePartRequest`, `StateHeaderRequest` and `StateRequestAck` have no `T2MessageBody`. Nodes
+/// on the previous release send and forward such messages. Their header is accepted, and the
+/// message is dropped when its body fails to decode.
+// TODO(network-overhaul): Remove these kinds in the next release.
 #[derive(
-    BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, ProtocolSchema,
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    ProtocolSchema,
+    strum::IntoStaticStr,
 )]
+#[cfg_attr(test, derive(strum::EnumVariantNames))]
 #[borsh(use_discriminant = true)]
 #[repr(u8)]
 pub enum T2MessageKind {
@@ -104,9 +138,47 @@ pub enum T2MessageKind {
     StateRequestAck = 11,
 }
 
+#[derive(strum::IntoStaticStr)]
+enum MessageSizeClass {
+    Small,
+    Medium,
+    Large,
+    Huge,
+}
+
 impl PeerMessageKind {
-    /// Maximum allowed size (in bytes) of the encoded form of a message of this kind.
+    /// Maximum encoded body size in bytes.
     pub(crate) fn max_size(&self) -> usize {
+        match self.size_class() {
+            MessageSizeClass::Small => MAX_SMALL_MESSAGE_SIZE,
+            MessageSizeClass::Medium => MAX_MEDIUM_MESSAGE_SIZE,
+            MessageSizeClass::Large => MAX_LARGE_MESSAGE_SIZE,
+            MessageSizeClass::Huge => MAX_HUGE_MESSAGE_SIZE,
+        }
+    }
+
+    pub(crate) fn decode_memory_limit(&self, limits: &DecodeMemoryLimits) -> usize {
+        match self.size_class() {
+            MessageSizeClass::Small => limits.low_bytes,
+            MessageSizeClass::Medium => limits.medium_bytes,
+            MessageSizeClass::Large | MessageSizeClass::Huge => limits.high_bytes,
+        }
+    }
+
+    pub(crate) fn size_class_name(&self) -> &'static str {
+        self.size_class().into()
+    }
+
+    /// Matches `PeerMessage::msg_variant` even when the body cannot be decoded.
+    pub(crate) fn variant(&self) -> &'static str {
+        match self {
+            PeerMessageKind::Routed(TieredMessageKind::T1(kind)) => kind.into(),
+            PeerMessageKind::Routed(TieredMessageKind::T2(kind)) => kind.into(),
+            _ => self.into(),
+        }
+    }
+
+    fn size_class(&self) -> MessageSizeClass {
         use T1MessageKind::*;
         use T2MessageKind::*;
         use TieredMessageKind::{T1, T2};
@@ -126,7 +198,7 @@ impl PeerMessageKind {
             | PeerMessageKind::LastEdge
             | PeerMessageKind::PeersRequest
             | PeerMessageKind::Challenge // challenges are disabled
-            | PeerMessageKind::EpochSyncRequest => MAX_SMALL_MESSAGE_SIZE,
+            | PeerMessageKind::EpochSyncRequest => MessageSizeClass::Small,
 
             PeerMessageKind::PeersResponse
             | PeerMessageKind::Transaction
@@ -135,14 +207,14 @@ impl PeerMessageKind {
             | PeerMessageKind::SyncSnapshotHosts
             | PeerMessageKind::BlockHeaders
             | PeerMessageKind::Block
-            | PeerMessageKind::OptimisticBlock => MAX_MEDIUM_MESSAGE_SIZE,
+            | PeerMessageKind::OptimisticBlock => MessageSizeClass::Medium,
 
-            PeerMessageKind::VersionedStateResponse => MAX_LARGE_MESSAGE_SIZE,
-            PeerMessageKind::EpochSyncResponse => MAX_HUGE_MESSAGE_SIZE,
+            PeerMessageKind::VersionedStateResponse => MessageSizeClass::Large,
+            PeerMessageKind::EpochSyncResponse => MessageSizeClass::Huge,
             PeerMessageKind::Routed(kind) => match kind {
                 T1(kind) => match kind {
                     BlockApproval | VersionedChunkEndorsement | SpiceChunkEndorsement => {
-                        MAX_SMALL_MESSAGE_SIZE
+                        MessageSizeClass::Small
                     }
 
                     PartialEncodedChunkForward
@@ -150,16 +222,14 @@ impl PeerMessageKind {
                     | ContractCodeRequest
                     | SpiceDataRequest
                     | SpiceChunkContractAccesses
-                    | SpiceContractCodeRequest
-                    | VersionedPartialEncodedChunk => MAX_MEDIUM_MESSAGE_SIZE,
+                    | VersionedPartialEncodedChunk => MessageSizeClass::Medium,
 
                     PartialEncodedStateWitness
                     | PartialEncodedStateWitnessForward
                     | VersionedPartialEncodedStateWitness
                     | VersionedPartialEncodedStateWitnessForward
                     | ContractCodeResponse
-                    | SpicePartialData
-                    | SpiceContractCodeResponse => MAX_LARGE_MESSAGE_SIZE,
+                    | SpicePartialData => MessageSizeClass::Large,
                 },
                 T2(kind) => match kind {
                     TxStatusRequest
@@ -168,14 +238,14 @@ impl PeerMessageKind {
                     | ChunkStateWitnessAck
                     | StatePartRequest
                     | StateHeaderRequest
-                    | StateRequestAck => MAX_SMALL_MESSAGE_SIZE,
+                    | StateRequestAck => MessageSizeClass::Small,
 
                     ForwardTx
                     | PartialEncodedChunkRequest
                     | TxStatusResponse
-                    | PartialEncodedChunkResponse => MAX_MEDIUM_MESSAGE_SIZE,
+                    | PartialEncodedChunkResponse => MessageSizeClass::Medium,
 
-                    PartialEncodedContractDeploys => MAX_LARGE_MESSAGE_SIZE,
+                    PartialEncodedContractDeploys => MessageSizeClass::Large,
                 },
             },
         }
@@ -250,8 +320,6 @@ impl T1MessageBody {
             T1MessageBody::SpiceChunkContractAccesses(_) => {
                 T1MessageKind::SpiceChunkContractAccesses
             }
-            T1MessageBody::SpiceContractCodeRequest(_) => T1MessageKind::SpiceContractCodeRequest,
-            T1MessageBody::SpiceContractCodeResponse(_) => T1MessageKind::SpiceContractCodeResponse,
             T1MessageBody::VersionedPartialEncodedStateWitness(_) => {
                 T1MessageKind::VersionedPartialEncodedStateWitness
             }
@@ -277,12 +345,35 @@ impl T2MessageBody {
             T2MessageBody::Ping(_) => T2MessageKind::Ping,
             T2MessageBody::Pong(_) => T2MessageKind::Pong,
             T2MessageBody::ChunkStateWitnessAck(_) => T2MessageKind::ChunkStateWitnessAck,
-            T2MessageBody::StatePartRequest(_) => T2MessageKind::StatePartRequest,
             T2MessageBody::PartialEncodedContractDeploys(_) => {
                 T2MessageKind::PartialEncodedContractDeploys
             }
-            T2MessageBody::StateHeaderRequest(_) => T2MessageKind::StateHeaderRequest,
-            T2MessageBody::StateRequestAck(_) => T2MessageKind::StateRequestAck,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PeerMessageKind, T1MessageKind, T2MessageKind};
+    use crate::network_protocol::{PeerMessage, T1MessageBody, T2MessageBody};
+    use strum::VariantNames;
+
+    #[test]
+    fn kind_variant_names_match_message_variant_names() {
+        assert_eq!(PeerMessageKind::VARIANTS, PeerMessage::VARIANTS);
+        assert_eq!(T1MessageKind::VARIANTS, T1MessageBody::VARIANTS);
+
+        // TODO(network-overhaul): Remove with these kinds, which have no `T2MessageBody`.
+        let without_body: [&str; 3] = [
+            T2MessageKind::StatePartRequest.into(),
+            T2MessageKind::StateHeaderRequest.into(),
+            T2MessageKind::StateRequestAck.into(),
+        ];
+        let with_body: Vec<&str> = T2MessageKind::VARIANTS
+            .iter()
+            .copied()
+            .filter(|kind| !without_body.contains(kind))
+            .collect();
+        assert_eq!(with_body, T2MessageBody::VARIANTS);
     }
 }

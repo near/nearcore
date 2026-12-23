@@ -1,7 +1,6 @@
 use near_o11y::metrics::{
-    HistogramVec, IntCounter, IntCounterVec, IntGauge, exponential_buckets, linear_buckets,
-    try_create_histogram_vec, try_create_int_counter, try_create_int_counter_vec,
-    try_create_int_gauge,
+    HistogramVec, IntCounterVec, IntGauge, exponential_buckets, linear_buckets,
+    try_create_histogram_vec, try_create_int_counter_vec, try_create_int_gauge,
 };
 use near_primitives::stateless_validation::state_witness::ChunkStateWitness;
 use std::sync::LazyLock;
@@ -95,14 +94,6 @@ pub static PROCESS_CONTRACT_CODE_REQUEST_TIME: LazyLock<HistogramVec> = LazyLock
         "Total time taken to process contract code request from a chunk validator",
         &["shard_id"],
         Some(exponential_buckets(0.001, 2.0, 10).unwrap()),
-    )
-    .unwrap()
-});
-
-pub static SHADOW_CHUNK_VALIDATION_FAILED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    try_create_int_counter(
-        "near_shadow_chunk_validation_failed_total",
-        "Shadow chunk validation failures count",
     )
     .unwrap()
 });
