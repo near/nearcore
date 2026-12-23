@@ -25,7 +25,7 @@ use near_primitives::action::Action;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{ProcessedReceiptMetadata, Receipt, ReceiptSource};
 use near_primitives::types::{Balance, BlockId, BlockReference, EpochId, Finality, ShardId};
-use near_primitives::version::{ProtocolFeature, ProtocolVersion};
+use near_primitives::version::ProtocolVersion;
 use near_primitives::views::{
     BlockView, ChunkView, ExecutionOutcomeWithIdView, ExecutionStatusView, ReceiptEnumView,
     ReceiptView, SignedTransactionView, StateChangesView, TransactionEnvelopeView,
@@ -115,12 +115,10 @@ pub async fn build_streamer_message(
         })
         .collect::<Vec<_>>();
 
-    // TODO(spice): Add indexer support for spice.
-    if ProtocolFeature::Spice.enabled(protocol_version) {
-        return Ok(StreamerMessage { block, shards: indexer_shards });
-    }
-
     for chunk in chunks {
+        // TODO(spice-indexer): spice chunks carry no receipts, so `receipts` is empty. Under spice
+        // the shard executes at every block, so fill it from this shard's `DBCol::OutgoingReceipts`
+        // at the previous block.
         let ChunkView { transactions, author, header, receipts: chunk_prev_outgoing_receipts } =
             chunk;
 
@@ -358,6 +356,8 @@ impl IndexerViewClientFetcher {
         tracing::debug!(target: INDEXER, height = block.header.height,  "fetch chunks for block");
         let mut futures = FuturesUnordered::new();
         for chunk in &block.chunks {
+            // TODO(spice-indexer): under spice a shard without a new chunk still executes its
+            // incoming and delayed receipts; build its shard from that execution too.
             if !chunk.is_new_chunk(block.header.height) {
                 continue;
             }

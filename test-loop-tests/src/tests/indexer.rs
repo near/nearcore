@@ -26,7 +26,6 @@ use near_primitives::types::{AccountId, Balance, BlockHeight, Finality, NumBlock
 use near_primitives::utils::{
     create_ecc_outcome_id, get_block_shard_id, get_outcome_id_block_hash,
 };
-use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_primitives::views::{
     AccountContractView, ActionView, ExecutionStatusView, ReceiptEnumView, ReceiptView,
     StateChangeCauseView, StateChangeValueView, TransactionEnvelopeView,
@@ -51,14 +50,12 @@ fn test_indexer_basic() {
     }
 }
 
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_local_receipt() {
     init_test_logger();
 
     let mut env = setup();
     let tx = create_local_tx(&env);
-    let submit_tx_height = env.rpc_node().head().height;
     let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(5)).unwrap();
     let tx_outcome_status = outcome.transaction_outcome.outcome.status;
     let ExecutionStatusView::SuccessReceiptId(receipt_id) = tx_outcome_status else {
@@ -69,7 +66,8 @@ fn test_indexer_local_receipt() {
     assert_eq!(outcome.receipts_outcome.len(), 2);
     let receipt_outcome = &outcome.receipts_outcome[0];
 
-    let tx_included_height = submit_tx_height + 3;
+    let tx_included_height =
+        env.rpc_node().block(outcome.transaction_outcome.block_hash).header().height();
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
     let indexer_shard = &msg.shards[0];
@@ -162,7 +160,6 @@ fn ecc_self_transfer_contract() -> Vec<u8> {
 /// This test needs two transactions (unlike the GC test which only needs one):
 /// the GC test only checks that the receipt is *stored*, while this test needs
 /// the callback to *execute* so the indexer has an outcome to index.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_instant_receipt() {
     init_test_logger();
@@ -255,7 +252,6 @@ fn test_indexer_instant_receipt() {
     assert!(is_promise_yield, "receipt should have is_promise_yield=true");
 }
 
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_delayed_local_receipt() {
     init_test_logger();
@@ -276,7 +272,8 @@ fn test_indexer_delayed_local_receipt() {
     let last_tx_outcome = env
         .validator_runner()
         .run_until_outcome_available(last_tx.get_hash(), Duration::seconds(2));
-    let last_tx_included_height = env.validator().head().height;
+    let last_tx_included_height =
+        env.validator().block(last_tx_outcome.block_hash).header().height();
     let ExecutionStatus::SuccessReceiptId(last_tx_receipt_id) =
         last_tx_outcome.outcome_with_id.outcome.status
     else {
@@ -285,7 +282,8 @@ fn test_indexer_delayed_local_receipt() {
     let last_tx_receipt_outcome = env
         .validator_runner()
         .run_until_outcome_available(last_tx_receipt_id, Duration::seconds(2));
-    let last_tx_receipt_executed_height = env.validator().head().height;
+    let last_tx_receipt_executed_height =
+        env.validator().block(last_tx_receipt_outcome.block_hash).header().height();
     assert_eq!(last_tx_receipt_executed_height, last_tx_included_height + 2);
 
     let mut indexer_receiver =
@@ -303,7 +301,6 @@ fn test_indexer_delayed_local_receipt() {
     assert_eq!(delayed_receipt_outcome.receipt.receipt_id, last_tx_receipt_id);
 }
 
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_failed_local_tx() {
     init_test_logger();
@@ -313,7 +310,7 @@ fn test_indexer_failed_local_tx() {
         AdvProduceChunksMode::ProduceWithoutTx,
     ));
     let tx = create_local_tx(&env);
-    env.validator().submit_tx(tx);
+    let tx_hash = env.validator().submit_tx(tx);
     // Wait for the transaction to expire. This will happen because the chunk producer
     // does not include any transactions in the chunks (enabled by the adversarial message above).
     env.validator_runner().run_for_number_of_blocks((TX_VALIDITY_PERIOD + 1) as usize);
@@ -323,7 +320,9 @@ fn test_indexer_failed_local_tx() {
         AdvProduceChunksMode::ProduceWithoutTxValidityCheck,
     ));
 
-    let tx_included_height = env.validator().head().height + 2;
+    let tx_outcome =
+        env.validator_runner().run_until_outcome_available(tx_hash, Duration::seconds(5));
+    let tx_included_height = env.validator().block(tx_outcome.block_hash).header().height();
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
     let indexer_shard = &msg.shards[0];
@@ -337,16 +336,11 @@ fn test_indexer_failed_local_tx() {
     assert!(indexer_shard.receipt_execution_outcomes.is_empty());
 }
 
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_deploy_contract_local_tx() {
     init_test_logger();
     let mut env = setup();
-    deploy_test_contract(&mut env);
-    // The deploy_contract receipt also produces a price_surplus refund receipt processed one
-    // block later, so `head` ends up one block past the block that actually contains the tx;
-    // back off by that amount to land on the tx block.
-    let deploy_contract_height = env.validator().head().height - 1;
+    let deploy_contract_height = deploy_test_contract(&mut env);
 
     let mut indexer_receiver =
         start_indexer(&env, SyncModeEnum::BlockHeight(deploy_contract_height));
@@ -373,7 +367,6 @@ fn test_indexer_deploy_contract_local_tx() {
 /// view (V4+) must carry the resolved `GlobalHash` contract — the case the
 /// new metadata variant exists to surface, since the receiver account is
 /// `user_account` but the actually-executed code lives at the global hash.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_global_contract_function_call_metadata() {
     init_test_logger();
@@ -442,7 +435,6 @@ fn test_indexer_global_contract_function_call_metadata() {
 /// Submits multiple local transactions in the same chunk and verifies
 /// that the indexer returns receipt execution outcomes in the same order
 /// as the corresponding transactions, which is the execution order.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_receipt_execution_outcomes_order() {
     init_test_logger();
@@ -457,8 +449,10 @@ fn test_indexer_receipt_execution_outcomes_order() {
 
     // Wait for all transactions to be included and local receipts executed.
     let last_tx = txs.last().unwrap();
-    env.validator_runner().run_until_outcome_available(last_tx.get_hash(), Duration::seconds(5));
-    let tx_included_height = env.validator().head().height;
+    let last_tx_outcome = env
+        .validator_runner()
+        .run_until_outcome_available(last_tx.get_hash(), Duration::seconds(5));
+    let tx_included_height = env.validator().block(last_tx_outcome.block_hash).header().height();
 
     let mut indexer_receiver = start_indexer(&env, SyncModeEnum::BlockHeight(tx_included_height));
     let msg = receive_indexer_message(&mut env, &mut indexer_receiver);
@@ -494,7 +488,6 @@ fn test_indexer_receipt_execution_outcomes_order() {
 /// `StreamerMessage`, and no amount of retrying brings the receipt back. With
 /// `skip_broken_blocks` the streamer must give up on that height and carry on
 /// with the next one instead of terminating the node.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_skip_broken_block() {
     init_test_logger();
@@ -513,7 +506,6 @@ fn test_indexer_skip_broken_block() {
 }
 
 /// Two consecutive broken blocks are correctly skipped when `skip_broken_blocks` is enabled.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 fn test_indexer_skip_adjacent_broken_blocks() {
     init_test_logger();
@@ -538,7 +530,6 @@ fn test_indexer_skip_adjacent_broken_blocks() {
 
 /// The very same block must instead terminate a regular indexer: silently
 /// dropping it would leave an unnoticed gap in the stream.
-#[ignore_spice("TODO(spice-test)")]
 #[test]
 #[should_panic(expected = "failed to build streamer message at height")]
 fn test_indexer_broken_block_terminates_streamer() {
@@ -723,11 +714,6 @@ fn receive_indexer_message(
         |client| client.experimental_indexer_block(message.block.header.hash),
         Duration::seconds(5),
     );
-    // spice-return-ok: the indexer RPC is unsupported under spice, which this checks.
-    if ProtocolFeature::Spice.enabled(PROTOCOL_VERSION) {
-        assert_eq!(response.unwrap_err().data.as_ref().unwrap()["name"], "UNSUPPORTED");
-        return message;
-    }
     let response = response.unwrap();
     let direct: StreamerMessage = from_value(to_value(&response).unwrap()).unwrap();
     assert_eq!(to_value(&direct).unwrap(), to_value(&message).unwrap());
@@ -760,14 +746,13 @@ fn create_burn_gas_tx(env: &TestLoopEnv, gas_to_burn: Gas) -> SignedTransaction 
     )
 }
 
-fn deploy_test_contract(env: &mut TestLoopEnv) {
+/// Deploys the test contract and returns the height of the block that includes the deploy.
+fn deploy_test_contract(env: &mut TestLoopEnv) -> BlockHeight {
     let tx = env.rpc_node().tx_deploy_test_contract(&user_account());
-    env.rpc_runner().run_tx(tx, Duration::seconds(3));
+    let outcome = env.rpc_runner().execute_tx(tx, Duration::seconds(3)).unwrap();
+    env.rpc_node().block(outcome.transaction_outcome.block_hash).header().height()
 }
 
-#[ignore_spice(
-    "TODO(spice-test): the indexer streams no receipts, outcomes or state changes under spice yet."
-)]
 #[test]
 fn test_indexer_rpc_state_changes_and_retained_history() {
     let mut env = setup();
@@ -805,12 +790,11 @@ fn test_indexer_rpc_state_changes_and_retained_history() {
     }), "expected exact key, value and receipt cause in historical HTTP message");
 }
 
-#[ignore_spice("TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.")]
 #[test]
 fn test_indexer_rpc_rejects_missing_execution_indexes() {
     for column in [DBCol::OutcomeIds, DBCol::ProcessedReceiptIds] {
         let mut env = setup();
-        let block_hash = env.validator().head().last_block_hash;
+        let block_hash = env.validator().last_executed().last_block_hash;
         let key = get_block_shard_id(&block_hash, 0.into());
         let store = env.validator().store();
         assert!(store.exists(column, &key));
@@ -828,7 +812,6 @@ fn test_indexer_rpc_rejects_missing_execution_indexes() {
     }
 }
 
-#[ignore_spice("TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.")]
 #[test]
 fn test_indexer_rpc_rejects_missing_outcome_or_receipt() {
     for drop_outcome in [true, false] {
@@ -906,11 +889,10 @@ fn test_indexer_rpc_requires_execution_data() {
     }
 }
 
-#[ignore_spice("TODO(spice-test): EXPERIMENTAL_indexer_block returns Unsupported under spice.")]
 #[test]
 fn test_indexer_rpc_rejects_concurrent_assembly() {
     let mut env = setup();
-    let block_hash = env.validator().head().last_block_hash;
+    let block_hash = env.validator().last_executed().last_block_hash;
     let (first, second) = env
         .node_runner(0)
         .run_with_jsonrpc_client(
@@ -934,9 +916,6 @@ fn test_indexer_rpc_rejects_concurrent_assembly() {
         .unwrap();
 }
 
-#[ignore_spice(
-    "TODO(spice-test): the indexer streams no receipts, outcomes or state changes under spice yet."
-)]
 #[test]
 fn test_indexer_rpc_tracks_multiple_shards() {
     let mut env = TestLoopBuilder::new()
