@@ -25,6 +25,7 @@
 * Nodes now enforce [`network.decode_memory_limits`](docs/advanced_configuration/networking.md#decode-memory-limits) on borsh message bodies. They drop a message that takes up more memory than its limit and keep the connection open. ([#16925](https://github.com/near/nearcore/pull/16925))
 * The new histogram `near_peer_message_decode_charged_bytes` shows how much memory decoded borsh messages take up, by message size class. `near_dropped_message_by_type_and_reason_count` reports messages over their limit as `DecodeMemoryLimitExceeded`. ([#16925](https://github.com/near/nearcore/pull/16925))
 * Removed the `network.experimental.direct_state_requests_disabled` option: a node always requests state directly from snapshot hosts, the default since 2.15.
+* `sandbox_fast_forward` now returns once the final block reaches the target height, not just the head, so `finality: final` queries made right after it see the fast-forwarded chain. ([#17130](https://github.com/near/nearcore/pull/17130))
 
 ## [2.15.0]
 
