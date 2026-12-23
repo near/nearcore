@@ -550,9 +550,14 @@ impl BlockAction for AccountDeletedAfterSplit {
                     delete_tx_hash,
                     deleted_at_height,
                 } => {
-                    if tip.height != deleted_at_height + epoch_length {
+                    let outcome_check_height = deleted_at_height + epoch_length;
+                    if tip.height < outcome_check_height {
                         return ControlFlow::Continue(());
                     }
+                    assert_eq!(
+                        tip.height, outcome_check_height,
+                        "request node skipped height {outcome_check_height}"
+                    );
                     let status = request_node
                         .client()
                         .chain
