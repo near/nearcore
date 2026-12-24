@@ -2,7 +2,8 @@
 //!
 //! This module exposes two adapters that translate runtime interactions into TestLoop events:
 //! - `TestLoopFutureSpawner` implements [`FutureSpawner`] by enqueueing futures onto the loop so
-//!   any `spawn_boxed` call becomes a scheduled callback that the loop will poll to completion.
+//!   any `spawn_boxed` call becomes a scheduled callback that the loop will poll to completion,
+//!   optionally delaying their start via a caller-provided function.
 //! - `TestLoopAsyncComputationSpawner` implements [`AsyncComputationSpawner`] by scheduling
 //!   blocking or synchronous computations through the loop, optionally delaying them via a
 //!   caller-provided function.
@@ -20,18 +21,36 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::task::Context;
 
-/// Alias so the pending event sender can be handed to components that expect a [`FutureSpawner`].
-pub type TestLoopFutureSpawner = PendingEventsSender;
+/// [`FutureSpawner`] implementation that drives the futures via the TestLoop.
+#[derive(Clone)]
+pub struct TestLoopFutureSpawner {
+    sender: PendingEventsSender,
+    artificial_delay: Arc<dyn Fn(&str) -> Duration + Send + Sync>,
+}
+
+impl TestLoopFutureSpawner {
+    pub(crate) fn new(
+        sender: PendingEventsSender,
+        artificial_delay: impl Fn(&str) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        Self { sender, artificial_delay: Arc::new(artificial_delay) }
+    }
+}
 
 impl FutureSpawner for TestLoopFutureSpawner {
     fn spawn_boxed(&self, description: &str, f: BoxFuture<'static, ()>) {
         let task = Arc::new(FutureTask {
             future: Mutex::new(Some(f)),
-            sender: self.clone(),
+            sender: self.sender.clone(),
             description: description.to_string(),
         });
         let callback = move |_: &mut TestLoopData| drive_futures(&task);
-        self.send(format!("FutureSpawn({})", description), Box::new(callback));
+        // Only the first poll is delayed. Once started, the future is polled as soon as it is woken.
+        self.sender.send_with_delay(
+            format!("FutureSpawn({})", description),
+            Box::new(callback),
+            (self.artificial_delay)(description),
+        );
     }
 }
 
