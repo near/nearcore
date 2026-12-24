@@ -96,10 +96,18 @@ pub enum ImplicitTransitionParams {
     /// Transition resulted from application of an old chunk. Defined by block
     /// of that chunk and its shard.
     ApplyOldChunk(ApplyChunkBlockContext, ShardUId),
-    /// Transition resulted from resharding. Defined by boundary account, mode
-    /// saying which of child shards to retain, child shard uid, and the
-    /// locally determined boundary block hash.
-    Resharding(AccountId, RetainMode, ShardUId, CryptoHash),
+    /// Transition resulted from resharding.
+    Resharding(ReshardingTransition),
+}
+
+/// A split of a parent shard after the boundary block: the child shard keeps the `retain_mode`
+/// side of `boundary_account`.
+pub struct ReshardingTransition {
+    pub boundary_account: AccountId,
+    pub retain_mode: RetainMode,
+    pub child_shard_uid: ShardUId,
+    /// The last block of the parent shard's epoch, determined locally.
+    pub boundary_block_hash: CryptoHash,
 }
 
 struct StateWitnessBlockRange {
@@ -182,13 +190,13 @@ fn get_state_witness_block_range(
         let epoch_id = epoch_manager.get_epoch_id_from_prev_block(prev_hash)?;
         let shard_uid = shard_id_to_uid(epoch_manager, position.shard_id, &epoch_id)?;
 
-        if let Some(transition) = get_resharding_transition(
-            epoch_manager,
-            position.prev_block.header(),
-            shard_uid,
-            position.num_new_chunks_seen,
-        )? {
-            implicit_transition_params.push(transition);
+        // If we have already seen a new chunk, we don't need to validate
+        // resharding transition.
+        if position.num_new_chunks_seen == 0
+            && let Some(transition) =
+                get_resharding_transition(epoch_manager, position.prev_block.header(), shard_uid)?
+        {
+            implicit_transition_params.push(ImplicitTransitionParams::Resharding(transition));
         }
         let (prev_shard_layout, prev_shard_id, prev_shard_index) =
             epoch_manager.get_prev_shard_id_from_prev_hash(prev_hash, position.shard_id)?;
@@ -248,18 +256,11 @@ fn get_state_witness_block_range(
 /// Checks if chunk validation requires a transition to new shard layout in the
 /// block with `prev_hash`, with a split resulting in the `shard_uid`, and if
 /// so, returns the corresponding resharding transition parameters.
-fn get_resharding_transition(
+pub(crate) fn get_resharding_transition(
     epoch_manager: &dyn EpochManagerAdapter,
     prev_header: &BlockHeader,
     shard_uid: ShardUId,
-    num_new_chunks_seen: u32,
-) -> Result<Option<ImplicitTransitionParams>, Error> {
-    // If we have already seen a new chunk, we don't need to validate
-    // resharding transition.
-    if num_new_chunks_seen > 0 {
-        return Ok(None);
-    }
-
+) -> Result<Option<ReshardingTransition>, Error> {
     let shard_layout = epoch_manager.get_shard_layout_from_prev_block(prev_header.hash())?;
     let prev_epoch_id = epoch_manager.get_prev_epoch_id_from_prev_block(prev_header.hash())?;
     let prev_shard_layout = epoch_manager.get_shard_layout(&prev_epoch_id)?;
@@ -280,23 +281,20 @@ fn get_resharding_transition(
         None => return Ok(None),
     };
 
-    if params.left_child_shard == shard_uid {
-        Ok(Some(ImplicitTransitionParams::Resharding(
-            params.boundary_account,
-            RetainMode::Left,
-            shard_uid,
-            *prev_header.hash(),
-        )))
+    let retain_mode = if params.left_child_shard == shard_uid {
+        RetainMode::Left
     } else if params.right_child_shard == shard_uid {
-        Ok(Some(ImplicitTransitionParams::Resharding(
-            params.boundary_account,
-            RetainMode::Right,
-            shard_uid,
-            *prev_header.hash(),
-        )))
+        RetainMode::Right
     } else {
-        Ok(None)
-    }
+        return Ok(None);
+    };
+
+    Ok(Some(ReshardingTransition {
+        boundary_account: params.boundary_account,
+        retain_mode,
+        child_shard_uid: shard_uid,
+        boundary_block_hash: *prev_header.hash(),
+    }))
 }
 
 /// Pre-validates the chunk's receipts and transactions against the chain.
@@ -683,9 +681,7 @@ pub fn validate_chunk_state_witness_impl(
     {
         let transition_block_hash = match &implicit_transition_params {
             ImplicitTransitionParams::ApplyOldChunk(..) => transition.block_hash,
-            ImplicitTransitionParams::Resharding(_, _, _, boundary_block_hash) => {
-                *boundary_block_hash
-            }
+            ImplicitTransitionParams::Resharding(resharding) => resharding.boundary_block_hash,
         };
         let (shard_uid, next_chunk_extra) = match implicit_transition_params {
             ImplicitTransitionParams::ApplyOldChunk(block, shard_uid) => {
@@ -711,12 +707,12 @@ pub fn validate_chunk_state_witness_impl(
                 )?;
                 (shard_uid, chunk_extra.next_for_old_chunk(apply_result.new_root))
             }
-            ImplicitTransitionParams::Resharding(
+            ImplicitTransitionParams::Resharding(ReshardingTransition {
                 boundary_account,
                 retain_mode,
                 child_shard_uid,
                 boundary_block_hash,
-            ) => {
+            }) => {
                 let old_root = *chunk_extra.state_root();
                 let partial_storage = PartialStorage { nodes: transition.base_state.clone() };
                 let parent_trie = Trie::from_recorded_storage(partial_storage, old_root);

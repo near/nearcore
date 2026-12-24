@@ -7,6 +7,7 @@ use crate::spice::chunk_validator_actor::send_spice_chunk_endorsement;
 use crate::spice::data_distributor_actor::{
     SpiceDataDistributorAdapter, SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness,
 };
+use itertools::Itertools;
 use near_async::futures::AsyncComputationSpawner;
 use near_async::messaging::{CanSend, IntoSender, Sender};
 use near_chain::BlockHeader;
@@ -34,11 +35,14 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, StateSyncInfo};
 use near_primitives::spice::chunk_endorsement::SpiceChunkEndorsement;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
+use near_primitives::state::PartialState;
 use near_primitives::stateless_validation::contract_distribution::{CodeHash, ContractUpdates};
+use near_primitives::stateless_validation::stored_chunk_state_transition_data::StoredChunkStateTransitionData;
 use near_primitives::types::chunk_extra::ChunkExtra;
 use near_primitives::types::{
     BlockExecutionResults, BlockHeight, ChunkExecutionResult, Gas, NumBlocks, ShardId, SpiceChunkId,
 };
+use near_primitives::utils::get_block_shard_id;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_runtime::SignedValidPeriodTransactions;
 use near_store::DBCol;
@@ -465,6 +469,23 @@ impl PerShardChunkExecutor {
             .collect()
     }
 
+    /// The parent's nodes that splitting it into child `shard_id` after `block_hash` read.
+    fn split_base_state(
+        &self,
+        block_hash: &CryptoHash,
+        shard_id: ShardId,
+    ) -> Result<PartialState, Error> {
+        let key = get_block_shard_id(block_hash, shard_id);
+        let Some(StoredChunkStateTransitionData::V1(data)) =
+            self.chain_store.store().get_ser(DBCol::StateTransitionData, &key)
+        else {
+            return Err(Error::Other(format!(
+                "missing split state of shard {shard_id} at block {block_hash}"
+            )));
+        };
+        Ok(data.base_state)
+    }
+
     /// Build this shard's apply job and submit it to the spawner. The on-done
     /// callback sends a scalar `ExecutorApplyChunksDone` back to the coordinator.
     fn dispatch_apply(
@@ -807,11 +828,25 @@ impl PerShardChunkExecutor {
         // Contract bytecodes are not included in the witness. They are sent
         // separately via SpiceChunkContractAccesses so that validators can
         // check their compiled contract cache and only request missing ones.
-        let pre_state = apply_result.proof.clone().unwrap().nodes;
+        let prev_block_hash = block.header().prev_hash();
+        let (prev_block_shard_layout, prev_block_shard_id, _) =
+            self.epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
+        let Some(proof) = &apply_result.proof else {
+            return Err(Error::Other("chunk apply recorded no reads".to_string()));
+        };
+        let pre_state = if prev_block_shard_id == shard_id {
+            proof.nodes.clone()
+        } else {
+            // A split's first chunk: validators replay the split on the parent's certified state
+            // root, so the witness also carries the parent's nodes the split read, each once.
+            let PartialState::TrieValues(apply_nodes) = &proof.nodes;
+            let PartialState::TrieValues(split_nodes) =
+                self.split_base_state(prev_block_hash, shard_id)?;
+            PartialState::TrieValues(
+                apply_nodes.iter().cloned().chain(split_nodes).unique().collect(),
+            )
+        };
         let source_receipt_proofs: HashMap<ShardId, ReceiptProof> = {
-            let prev_block_hash = block.header().prev_hash();
-            let (prev_block_shard_layout, prev_block_shard_id, _) =
-                self.epoch_manager.get_prev_shard_id_from_prev_hash(prev_block_hash, shard_id)?;
             let receipt_proofs = self.get_receipt_proofs_for_shard(
                 prev_block_hash,
                 &prev_block_shard_layout,
@@ -822,7 +857,6 @@ impl PerShardChunkExecutor {
                 .map(|proof| -> Result<_, Error> { Ok((proof.1.from_shard_id, proof)) })
                 .collect::<Result<_, Error>>()?
         };
-        // TODO(spice-resharding): Handle witness validation when resharding.
         let state_witness = SpiceChunkStateWitness::new(
             near_primitives::types::SpiceChunkId { block_hash: *block_hash, shard_id },
             pre_state,
