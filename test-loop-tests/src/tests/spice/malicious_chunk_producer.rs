@@ -23,7 +23,7 @@ use near_primitives::utils::{get_endorsements_key_prefix, get_spice_invalid_chun
 use near_store::DBCol;
 use near_store::adapter::StoreAdapter;
 use near_store::db::{COLD_HEAD_KEY, Database};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Test that a malicious chunk producer sending chunks with corrupted tx_root
 /// triggers the invalid chunk path, and under SPICE the chain still progresses
@@ -384,7 +384,8 @@ fn cold_head_height(node: &TestLoopNode) -> BlockHeight {
 
 /// Under SPICE an invalid chunk has no `ShardChunk` in `DBCol::Chunks`. Block processing must still
 /// update the pool and the pending transaction queue for a transaction included next to an invalid
-/// chunk, and a restart must rebuild the queue from the uncertified blocks.
+/// chunk, a reorg must be able to put the transaction back into the pool, and a restart must
+/// rebuild the queue from the uncertified blocks.
 #[spice_only_test]
 fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queue() {
     init_test_logger();
@@ -453,6 +454,12 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queu
             .get(&tx_shard_uid)
             .map(|queue| queue.get_pending_constraints(&tx).max_nonce)
     };
+    let pooled_txs = |node: &TestLoopNode| {
+        let mut pool = node.client().chunk_producer.sharded_tx_pool.lock();
+        pool.get_pool_iterator(tx_shard_uid).map_or(vec![], |pool| {
+            pool.drain().into_iter().map(|tx| tx.get_hash()).collect::<Vec<_>>()
+        })
+    };
     let node = env.node_for_account(&observer);
     let block = node.head_block();
     let chunks = block.chunks();
@@ -465,15 +472,17 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queu
             .is_some(),
         "the block with tx {tx_hash} has no invalid chunk before the tx chunk",
     );
-    let pooled = node
-        .client()
-        .chunk_producer
-        .sharded_tx_pool
-        .lock()
-        .get_pool_iterator(tx_shard_uid)
-        .map_or(0, |pool| pool.drain().len());
-    assert_eq!(pooled, 0, "tx {tx_hash} is still in the pool of {observer}");
+    assert_eq!(pooled_txs(&node), [], "tx {tx_hash} is still in the pool of {observer}");
     assert_eq!(pending_nonce(&node), Some(nonce), "block processing dropped the pending nonce");
+
+    // This is what a reorg does for a block that is no longer canonical. A real fork would not
+    // reach it: the new branch includes the same chunks, and their transactions are skipped.
+    for (exclude, expected) in [(HashSet::from([tx_hash]), vec![]), (HashSet::new(), vec![tx_hash])]
+    {
+        let mut node = env.node_for_account_mut(&observer);
+        node.client_actor().client.reintroduce_transactions_for_block(&block, &exclude).unwrap();
+        assert_eq!(pooled_txs(&env.node_for_account(&observer)), expected);
+    }
 
     let identifier = env.get_node_data_by_account_id(&observer).identifier.clone();
     let node_state = env.kill_node(&identifier);
