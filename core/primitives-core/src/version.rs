@@ -117,6 +117,8 @@ pub enum ProtocolFeature {
     ContractCompilationStatus,
     /// At a shard split, each child's `ChunkExtra` keeps only the parent's validator proposals
     /// for accounts in that child. Before, both children kept all of the parent's proposals.
+    /// Also, only the left child keeps the parent's bandwidth requests, because it is the one
+    /// that gets the parent's buffered receipts. Before, both children kept them.
     SplitValidatorProposalsByChild,
     /// Charge every trie node and value a contract storage operation visits as
     /// `touching_trie_node`, in one charge. Before, nodes the chunk had already visited were

@@ -9,6 +9,7 @@ use near_chain::types::Tip;
 use near_client::Client;
 use near_client::client_actor::ClientActor;
 use near_epoch_manager::shard_assignment::account_id_to_shard_id;
+use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::hash::CryptoHash;
 use near_primitives::receipt::{
     ActionReceiptV3, BufferedReceiptIndices, CreationProtocolVersion, DelayedReceiptIndices,
@@ -16,7 +17,7 @@ use near_primitives::receipt::{
 };
 use near_primitives::trie_key::TrieKey;
 use near_primitives::types::AccountId;
-use near_primitives::version::PROTOCOL_VERSION;
+use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::{ShardUId, get};
 
 pub enum ReceiptKind {
@@ -76,6 +77,66 @@ pub fn check_receipts_presence_after_resharding_block(
                 .iter()
                 .for_each(|account| check_receipts_at_block(client_actor, &account, &kind, &tip));
             checked_receipts.set(true);
+        },
+    );
+    LoopAction::new(action_fn, succeeded)
+}
+
+/// Checks the bandwidth requests that the first chunks of a split parent's children carry.
+/// The parent must have requests at the resharding block. The left child must carry them
+/// unchanged. From `SplitValidatorProposalsByChild`, the right child must carry none.
+pub fn check_bandwidth_requests_after_resharding_block(
+    account_in_left_child: AccountId,
+    account_in_right_child: AccountId,
+) -> LoopAction {
+    let (checked_requests, succeeded) = LoopAction::shared_success_flag();
+    let action_fn = Box::new(
+        move |node_datas: &[NodeExecutionData],
+              test_loop_data: &mut TestLoopData,
+              client_account_id: AccountId| {
+            let client_actor =
+                retrieve_client_actor(node_datas, test_loop_data, &client_account_id);
+            let client = &client_actor.client;
+            let epoch_manager = client.epoch_manager.as_ref();
+            let tip = client.chain.head().unwrap();
+            if !this_block_has_new_shard_layout(epoch_manager, &tip) {
+                return;
+            }
+
+            let parent_epoch_id = epoch_manager.get_epoch_id(&tip.prev_block_hash).unwrap();
+            let parent_shard_layout = epoch_manager.get_shard_layout(&parent_epoch_id).unwrap();
+            let parent_shard_uid =
+                parent_shard_layout.account_id_to_shard_uid(&account_in_left_child);
+            let parent_chunk_extra = client
+                .chain
+                .chain_store()
+                .get_chunk_extra(&tip.prev_block_hash, &parent_shard_uid)
+                .unwrap();
+            let parent_requests = parent_chunk_extra.bandwidth_requests().unwrap();
+            assert_ne!(parent_requests, &BandwidthRequests::empty());
+
+            let block = client.chain.get_block(&tip.last_block_hash).unwrap();
+            let child_shard_layout = epoch_manager.get_shard_layout(&tip.epoch_id).unwrap();
+            let chunks = block.chunks();
+            let first_chunk = |account_id: &AccountId| {
+                let shard_id = child_shard_layout.account_id_to_shard_id(account_id);
+                let shard_index = child_shard_layout.get_shard_index(shard_id).unwrap();
+                let chunk = chunks.get(shard_index).unwrap();
+                assert!(chunk.is_new_chunk(tip.height), "first chunk of {shard_id} is missing");
+                chunk
+            };
+            let left_chunk = first_chunk(&account_in_left_child);
+            let right_chunk = first_chunk(&account_in_right_child);
+            let protocol_version = epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap();
+            let right_requests =
+                if ProtocolFeature::SplitValidatorProposalsByChild.enabled(protocol_version) {
+                    &BandwidthRequests::empty()
+                } else {
+                    parent_requests
+                };
+            assert_eq!(left_chunk.bandwidth_requests(), Some(parent_requests));
+            assert_eq!(right_chunk.bandwidth_requests(), Some(right_requests));
+            checked_requests.set(true);
         },
     );
     LoopAction::new(action_fn, succeeded)
