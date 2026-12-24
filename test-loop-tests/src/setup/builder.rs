@@ -83,11 +83,12 @@ pub(crate) struct TestLoopBuilder {
     /// the corresponding pool entry's transport returns `Err(msg)` instead of
     /// dispatching the request. Used to simulate unreachable / stale nodes.
     rpc_pool_fault_handles: HashMap<AccountId, RpcFaultHandle>,
-    /// Optional per-`(account, task_name)` override of the spawner's
+    /// Optional per-`(account, task_name)` override of the spawners'
     /// artificial virtual delay. Returning `None` falls back to the
     /// test-loop default. Returning `Some(d)` sets the delay for that task.
-    /// Only consulted by the client's `AsyncComputationMultiSpawner` (which
-    /// runs `apply_chunks` and other async client computation); other
+    /// Consulted by the client's `AsyncComputationMultiSpawner` (which
+    /// runs `apply_chunks` and other async client computation) and by the
+    /// node's `FutureSpawner`, where it delays the start of the future; other
     /// per-node spawners still use the fixed test-loop default.
     task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
 }
@@ -118,7 +119,7 @@ impl TestLoopBuilder {
         }
     }
 
-    /// Override the test-loop spawner's artificial virtual delay per
+    /// Override the test-loop spawners' artificial virtual delay per
     /// `(account, task_name)`. Returning `None` falls back to the test-loop
     /// default. Used by tests that need to slow specific tasks on specific
     /// nodes (e.g. delay `"apply_chunks_optimistic"` on one validator to
