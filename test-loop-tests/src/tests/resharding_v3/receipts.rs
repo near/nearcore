@@ -3,8 +3,8 @@ use super::{
     TestReshardingParametersBuilder, get_base_shard_layout, test_resharding_v3_base,
 };
 use crate::utils::receipts::{
-    ReceiptKind, check_receipts_presence_after_resharding_block,
-    check_receipts_presence_at_resharding_block,
+    ReceiptKind, check_bandwidth_requests_after_resharding_block,
+    check_receipts_presence_after_resharding_block, check_receipts_presence_at_resharding_block,
 };
 use crate::utils::resharding::{
     call_burn_gas_contract, call_promise_yield, call_promise_yield_with_id,
@@ -193,6 +193,37 @@ fn slow_test_resharding_v3_large_receipts_towards_splitted_shard() {
         .add_loop_action(check_receipts_presence_after_resharding_block(
             vec![account_in_stable_shard],
             ReceiptKind::Buffered,
+        ))
+        .build();
+    test_resharding_v3_base(params);
+}
+
+/// This test sends large (3MB) receipts from a shard that will be split into two to a stable
+/// shard. The left child gets the parent's outgoing buffer, so it must also get the parent's
+/// bandwidth requests. The right child has nothing to send and must not request bandwidth.
+#[ignore_spice("TODO(spice-test, spice-resharding)")]
+#[test]
+fn slow_test_resharding_v3_large_receipts_from_splitted_shard() {
+    let account_in_left_child: AccountId = "account4".parse().unwrap();
+    let account_in_right_child: AccountId = "account6".parse().unwrap();
+    let accounts_in_stable_shard: Vec<AccountId> =
+        vec!["account1".parse().unwrap(), "account2".parse().unwrap()];
+
+    let params = TestReshardingParametersBuilder::default()
+        .deploy_test_contract(account_in_left_child.clone())
+        .deploy_test_contract(accounts_in_stable_shard[0].clone())
+        .deploy_test_contract(accounts_in_stable_shard[1].clone())
+        .add_loop_action(send_large_cross_shard_receipts(
+            vec![account_in_left_child.clone()],
+            accounts_in_stable_shard,
+        ))
+        .add_loop_action(check_receipts_presence_after_resharding_block(
+            vec![account_in_left_child.clone()],
+            ReceiptKind::Buffered,
+        ))
+        .add_loop_action(check_bandwidth_requests_after_resharding_block(
+            account_in_left_child,
+            account_in_right_child,
         ))
         .build();
     test_resharding_v3_base(params);

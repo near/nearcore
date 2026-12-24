@@ -750,6 +750,7 @@ pub fn validate_chunk_state_witness_impl(
                     child_congestion_info,
                     &child_shard_layout,
                     &child_shard_uid,
+                    retain_mode,
                     epoch_manager.get_epoch_protocol_version(&child_epoch_id)?,
                 );
 

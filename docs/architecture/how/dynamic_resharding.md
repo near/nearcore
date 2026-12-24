@@ -269,7 +269,7 @@ The parent shard's memtrie must be loaded when resharding executes (checked at `
 
 4. **`chain/chain/src/stateless_validation/state_witness.rs`** -- `get_incoming_receipts_for_shard` generates invalid proofs on resharding boundaries.
 
-5. **`chain/chain/src/resharding/manager.rs`** -- The resharding manager doesn't set all `ChunkExtra` fields (notably the new `proposed_split` field). From `SplitValidatorProposalsByChild` (nightly), each child keeps only the parent's validator proposals for its own accounts; before, both children kept all of them.
+5. **`chain/chain/src/resharding/manager.rs`** -- The resharding manager doesn't set all `ChunkExtra` fields (notably the new `proposed_split` field). From `SplitValidatorProposalsByChild` (nightly), each child keeps only the parent's validator proposals for its own accounts, and only the left child keeps the parent's bandwidth requests; before, both children kept all of them.
 
 6. **`runtime/runtime/src/congestion_control.rs`** -- Parent shard's outgoing buffer cleanup after resharding.
 

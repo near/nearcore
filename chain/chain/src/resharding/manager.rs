@@ -7,6 +7,7 @@ use near_async::messaging::CanSend;
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
 use near_epoch_manager::shard_tracker::ShardTracker;
+use near_primitives::bandwidth_scheduler::BandwidthRequests;
 use near_primitives::block::Block;
 use near_primitives::congestion_info::CongestionInfo;
 use near_primitives::hash::CryptoHash;
@@ -262,6 +263,7 @@ impl ReshardingManager {
                 child_congestion_info,
                 &child_shard_layout,
                 new_shard_uid,
+                retain_mode,
                 child_protocol_version,
             );
 
@@ -303,7 +305,8 @@ impl ReshardingManager {
     /// Builds a child's chunk extra at a split from the parent's. Chunk producers and
     /// stateless validation both use it, so they agree on the child's first chunk header.
     /// From `SplitValidatorProposalsByChild`, the child keeps only the parent's validator
-    /// proposals for its own accounts.
+    /// proposals for its own accounts, and only the left child keeps the parent's bandwidth
+    /// requests, because only the left child gets the parent's buffered receipts.
     // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger typing. Clarify
     // where it should happen when `State` and `FlatState` update is implemented.
     pub fn child_chunk_extra(
@@ -312,6 +315,7 @@ impl ReshardingManager {
         child_congestion_info: CongestionInfo,
         child_shard_layout: &ShardLayout,
         child_shard_uid: &ShardUId,
+        retain_mode: RetainMode,
         child_protocol_version: ProtocolVersion,
     ) -> ChunkExtra {
         let mut child_chunk_extra = parent_chunk_extra.clone();
@@ -321,6 +325,9 @@ impl ReshardingManager {
             child_chunk_extra.retain_validator_proposals(|account_id| {
                 child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
             });
+            if retain_mode == RetainMode::Right {
+                *child_chunk_extra.bandwidth_requests_mut() = BandwidthRequests::empty();
+            }
         }
         child_chunk_extra
     }
@@ -424,7 +431,9 @@ impl ReshardingManager {
 mod tests {
     use super::ReshardingManager;
     use near_crypto::{KeyType, PublicKey};
-    use near_primitives::bandwidth_scheduler::BandwidthRequests;
+    use near_primitives::bandwidth_scheduler::{
+        BandwidthRequest, BandwidthRequestBitmap, BandwidthRequests, BandwidthRequestsV1,
+    };
     use near_primitives::congestion_info::CongestionInfo;
     use near_primitives::hash::CryptoHash;
     use near_primitives::shard_layout::ShardLayout;
@@ -433,10 +442,11 @@ mod tests {
     use near_primitives::types::{AccountId, Balance, Gas, ProtocolVersion};
     use near_primitives::version::ProtocolFeature;
     use near_store::ShardUId;
+    use near_store::trie::ops::resharding::RetainMode;
 
     /// The shard below "test1" splits at "boundary". Returns the child layout and the
-    /// parent's chunk extra, which holds a proposal for "alice" (left child) and "carol"
-    /// (right child).
+    /// parent's chunk extra, which holds a bandwidth request and a proposal for "alice"
+    /// (left child) and "carol" (right child).
     fn split_with_proposal_in_each_child() -> (ShardLayout, ChunkExtra) {
         let base_shard_layout = ShardLayout::multi_shard(3, 3);
         let child_shard_layout =
@@ -447,6 +457,11 @@ mod tests {
                 ValidatorStake::new(account_id.parse().unwrap(), public_key, Balance::from_near(1))
             })
             .to_vec();
+        let mut requested_values_bitmap = BandwidthRequestBitmap::new();
+        requested_values_bitmap.set_bit(0, true);
+        let bandwidth_requests = BandwidthRequests::V1(BandwidthRequestsV1 {
+            requests: vec![BandwidthRequest { to_shard: 1, requested_values_bitmap }],
+        });
         let parent_chunk_extra = ChunkExtra::new(
             &CryptoHash::default(),
             CryptoHash::default(),
@@ -455,29 +470,37 @@ mod tests {
             Gas::ZERO,
             Balance::ZERO,
             Some(CongestionInfo::default()),
-            BandwidthRequests::empty(),
+            bandwidth_requests,
             None,
         );
         (child_shard_layout, parent_chunk_extra)
     }
 
-    fn child_proposal_accounts(
+    fn child_chunk_extra(
         parent_chunk_extra: &ChunkExtra,
         child_shard_layout: &ShardLayout,
-        child_account: &str,
+        retain_mode: RetainMode,
         protocol_version: ProtocolVersion,
-    ) -> Vec<AccountId> {
+    ) -> ChunkExtra {
+        let child_account = match retain_mode {
+            RetainMode::Left => "alice",
+            RetainMode::Right => "carol",
+        };
         let child_shard_uid: ShardUId =
             child_shard_layout.account_id_to_shard_uid(&child_account.parse().unwrap());
-        let child_chunk_extra = ReshardingManager::child_chunk_extra(
+        ReshardingManager::child_chunk_extra(
             parent_chunk_extra,
             CryptoHash::default(),
             CongestionInfo::default(),
             child_shard_layout,
             &child_shard_uid,
+            retain_mode,
             protocol_version,
-        );
-        child_chunk_extra.validator_proposals().map(|p| p.account_id().clone()).collect()
+        )
+    }
+
+    fn proposal_accounts(chunk_extra: &ChunkExtra) -> Vec<AccountId> {
+        chunk_extra.validator_proposals().map(|p| p.account_id().clone()).collect()
     }
 
     #[test]
@@ -488,8 +511,22 @@ mod tests {
         // Check: each child keeps only the proposal of its own account.
         let alice: AccountId = "alice".parse().unwrap();
         let carol: AccountId = "carol".parse().unwrap();
-        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), vec![alice]);
-        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), vec![carol]);
+        let left = child_chunk_extra(&parent, &layout, RetainMode::Left, version);
+        let right = child_chunk_extra(&parent, &layout, RetainMode::Right, version);
+        assert_eq!(proposal_accounts(&left), vec![alice]);
+        assert_eq!(proposal_accounts(&right), vec![carol]);
+    }
+
+    #[test]
+    fn test_only_left_child_keeps_bandwidth_requests() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+
+        // Check: the parent's requests go to the child that gets its buffered receipts.
+        let left = child_chunk_extra(&parent, &layout, RetainMode::Left, version);
+        let right = child_chunk_extra(&parent, &layout, RetainMode::Right, version);
+        assert_eq!(left.bandwidth_requests(), parent.bandwidth_requests());
+        assert_eq!(right.bandwidth_requests(), Some(&BandwidthRequests::empty()));
     }
 
     #[test]
@@ -507,6 +544,7 @@ mod tests {
             child_congestion_info,
             &layout,
             &child_shard_uid,
+            RetainMode::Left,
             version,
         );
 
@@ -518,13 +556,15 @@ mod tests {
     // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
     // `SplitValidatorProposalsByChild`.
     #[test]
-    fn test_child_keeps_all_validator_proposals_before_feature() {
+    fn test_child_keeps_all_proposals_and_requests_before_feature() {
         let (layout, parent) = split_with_proposal_in_each_child();
         let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version() - 1;
 
-        // Check: both children keep all of the parent's proposals.
-        let all: Vec<AccountId> = vec!["alice".parse().unwrap(), "carol".parse().unwrap()];
-        assert_eq!(child_proposal_accounts(&parent, &layout, "alice", version), all);
-        assert_eq!(child_proposal_accounts(&parent, &layout, "carol", version), all);
+        // Check: both children keep all of the parent's proposals and bandwidth requests.
+        for retain_mode in [RetainMode::Left, RetainMode::Right] {
+            let child = child_chunk_extra(&parent, &layout, retain_mode, version);
+            assert_eq!(proposal_accounts(&child), proposal_accounts(&parent));
+            assert_eq!(child.bandwidth_requests(), parent.bandwidth_requests());
+        }
     }
 }
