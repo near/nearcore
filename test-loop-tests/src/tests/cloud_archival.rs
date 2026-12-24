@@ -382,7 +382,7 @@ impl CloudArchiveHarness {
     fn restart_writer(&mut self) {
         let node_data = self.env.get_node_data_by_account_id(&self.writer_id);
         let node_identifier = node_data.identifier.clone();
-        stop_and_restart_node(&mut self.env, node_identifier.as_str());
+        stop_and_restart_node(&mut self.env, &node_identifier);
     }
 
     fn bootstrap_historical_reader(

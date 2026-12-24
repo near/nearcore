@@ -9,6 +9,7 @@ use super::peer_manager_actor::{
 use super::spice_partial_data_faults::SpicePartialDataFaultState;
 use near_async::messaging::{IntoMultiSender, IntoSender, Sender};
 use near_async::test_loop::data::{TestLoopData, TestLoopDataHandle};
+use near_async::test_loop::identifier::Identifier;
 use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::Duration;
 use near_chain::resharding::resharding_actor::ReshardingActor;
@@ -89,6 +90,9 @@ pub struct SharedState {
     pub task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
     /// Fault injection for spice data distribution, armed by tests.
     pub spice_partial_data_faults: SpicePartialDataFaultState,
+    /// The nodes set up so far, in `TestLoopEnv::node_datas` order, for code that only gets the
+    /// test loop data, like the block observers' after-event hook.
+    pub node_datas: TestLoopDataHandle<Vec<NodeExecutionData>>,
 }
 
 /// This is the state associated with each node in the test loop environment before being built.
@@ -118,7 +122,7 @@ pub struct EndorsementDelay {
 /// We can access each of the individual actors and senders from this state.
 #[derive(Clone)]
 pub struct NodeExecutionData {
-    pub identifier: String,
+    pub identifier: Identifier,
     pub account_id: AccountId,
     pub peer_id: PeerId,
     /// Passed on to the node's restart, which reopens the snapshot from it.

@@ -322,11 +322,11 @@ pub fn setup_client(
         noop().into_sender()
     };
     let (shutdown_tx, mut shutdown_rx) = broadcast::channel::<ShutdownReason>(1);
-    let pending_denylist = test_loop.event_denylist();
-    let id = identifier.to_string();
+    let denylist = test_loop.data.denylist();
+    let id = identifier.into();
     test_loop.future_spawner(identifier).spawn("ShutdownWatcher", async move {
         let _ = shutdown_rx.recv().await;
-        pending_denylist.lock().push(id);
+        denylist.lock().insert(id);
     });
 
     let client_actor = ClientActor::new(
@@ -609,8 +609,19 @@ pub fn setup_client(
     let jsonrpc_transport: Arc<dyn RpcTransport> =
         Arc::new(TestLoopRpcTransport::new(jsonrpc_router));
 
+    // The endorsement-delay rule of the account outlives a killed node and reads its delay, so a
+    // restarted node shares it rather than starting from zero.
+    let endorsement_delay = test_loop
+        .data
+        .get(&shared_state.node_datas)
+        .iter()
+        .rev()
+        .find(|data| data.account_id == account_id)
+        .map(|previous| previous.endorsement_delay.clone())
+        .unwrap_or_default();
+
     let node_data = NodeExecutionData {
-        identifier: identifier.to_string(),
+        identifier: identifier.into(),
         account_id,
         peer_id,
         state_snapshot_handle,
@@ -633,7 +644,7 @@ pub fn setup_client(
         jsonrpc_transport,
         sharded_rpc_pool,
         store_config,
-        endorsement_delay: Default::default(),
+        endorsement_delay,
         pending_nonces: Default::default(),
     };
 
@@ -652,5 +663,6 @@ pub fn setup_client(
         added.register(&node_data, &test_loop.data, chunks_storage.clone(), &network_rules);
     }
 
+    test_loop.data.get_mut(&shared_state.node_datas).push(node_data.clone());
     node_data
 }
