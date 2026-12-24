@@ -475,8 +475,8 @@ fn test_spice_tx_next_to_invalid_chunk_updates_pool_and_pending_transaction_queu
     assert_eq!(pooled_txs(&node), [], "tx {tx_hash} is still in the pool of {observer}");
     assert_eq!(pending_nonce(&node), Some(nonce), "block processing dropped the pending nonce");
 
-    // This is what a reorg does for a block that is no longer canonical. A real fork would not
-    // reach it: the new branch includes the same chunks, and their transactions are skipped.
+    // A reorg does this for each block that is no longer canonical. A natural fork in test-loop
+    // doesn't cover it: the new branch includes the same chunks, so `exclude` has the transaction.
     for (exclude, expected) in [(HashSet::from([tx_hash]), vec![]), (HashSet::new(), vec![tx_hash])]
     {
         let mut node = env.node_for_account_mut(&observer);
