@@ -6,6 +6,7 @@
 
 ### Non-protocol Changes
 
+* The Rosetta RPC `/account/balance` endpoint now returns balances only for the requested `currencies`, as the Mesh (Rosetta) specification requires. Before, requesting `NEAR` failed with an "Unknown currency" error, and the NEAR balance was added to every response. Clients that request only tokens and also need the NEAR balance must add `{"symbol": "NEAR", "decimals": 24}` to `currencies`. Requests without `currencies`, or with an empty list, still return the NEAR balance.
 * The Rosetta RPC `/block` endpoint now returns transactions sorted by transaction identifier. Before, their order was random and changed between requests for the same block.
 * The JSON-RPC, its Prometheus server and the Rosetta RPC allow every origin listed in `cors_allowed_origins` again. Since the move to axum, only the last listed origin was allowed. A `*` anywhere in the list now allows any origin.
 * Removed the legacy static debug UI: the `/debug` landing page and `/debug/pages/{page}` catch-all are no longer served, and the `experimental_debug_pages_src_path` RPC config option is gone (nodes log a warning if it is still present in `config.json` and can have it removed). Use the React UI in `tools/debug-ui/` instead. The `/debug/api/*` and `/debug/client_config` JSON endpoints that the UI consumes are unchanged. ([#17180](https://github.com/near/nearcore/pull/17180))
