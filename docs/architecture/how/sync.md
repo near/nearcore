@@ -29,16 +29,26 @@ far behind it is, and routes it through the appropriate path.
 ### Picking the target height
 
 The height to sync to comes from a peer, and a peer's claim is acted on only
-once its approvals verify against a known epoch's validators (>2/3 stake).
+once its approvals verify against a trusted epoch's validators (>2/3 stake).
 That check is a pass over about 100 signatures, so the node pays for it only
 when the claim could change the decision:
 
 - A claim at or below `head + sync_height_threshold` is ignored: it cannot
   start sync. While already syncing the bar is the head itself.
+- A claim from a block outside the head's epoch and the next one is ignored.
+  An honest block above the head is in one of those two epochs, or in a later
+  epoch the node cannot verify yet. An older epoch's validators may have left
+  long ago and stopped guarding their keys, so their approvals prove nothing
+  about the current tip. A node bootstrapping through epoch sync keeps its head
+  at genesis until state sync finishes, so it checks against the header head
+  instead, which starts at the tip of the epoch sync proof it applied.
+- A proved height from an epoch the node no longer trusts stops counting as
+  soon as the trusted tip moves. A fresh node trusts the genesis epoch until
+  epoch sync, so it may have accepted a block forged with genesis keys before
+  it learned of a recent epoch.
 - A block the node requested proves nothing new. It was requested to reach a
   height already proved, and block processing checks its approvals anyway.
-- Each distinct header is checked once, whether it passes or fails, however
-  many peers relay it.
+- A header that verifies is checked once, however many peers relay it.
 
 A peer with no proved height reads as level with our head, so it stays a
 candidate to download from but never sets the target. Once the head has not

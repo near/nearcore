@@ -17,19 +17,24 @@ use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
 use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
+use assert_matches::assert_matches;
 use near_async::messaging::{CanSend, Sender};
 use near_async::time::Duration;
+use near_chain::Error;
 use near_chain_configs::TrackedShardsConfig;
 use near_client::BlockResponse;
+use near_client::Client;
 use near_crypto::{KeyType, SecretKey};
 use near_network::types::PeerInfo;
 use near_o11y::span_wrapped_msg::SpanWrappedMessageExt;
 use near_o11y::testonly::init_test_logger;
-use near_primitives::block::Block;
+use near_primitives::block::{Approval, ApprovalInner, Block};
+use near_primitives::hash::CryptoHash;
 use near_primitives::network::PeerId;
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::Balance;
 use near_primitives::types::BlockHeight;
+use near_primitives::types::{AccountId, EpochId};
 use std::sync::Arc;
 
 #[test]
@@ -296,18 +301,126 @@ fn test_max_prev_height_does_not_abort_node() {
     assert_certification_kept_up(&env);
 }
 
+// A long range attacker tries to force victim node into epoch sync.
+//
+// Scenario: a synced validator is fed a block that claims the genesis epoch and
+// a height far past the tip. The genesis block producers sign it and approve
+// it. Their keys stay valid for that epoch forever, even after they stop
+// validating, so whoever obtains them can forge such a block. The
+// verified-height gate must take approvals only from the head's epoch or the
+// next one, so the block never starts sync.
+//
+// Setup:
+//   - 4 validators, epoch_length=10, 4 shards, chain past the genesis epoch
+//   - Forge a block in the genesis epoch, with height far ahead of the current
+//     head, on top of a parent nobody has, so it stays an orphan and is never
+//     marked invalid
+#[test]
+fn test_synced_node_ignores_far_ahead_block_from_old_epoch() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let mut env = TestLoopBuilder::new()
+        .validators(4, 0)
+        .num_shards(4)
+        .epoch_length(epoch_length)
+        .track_all_shards()
+        .build();
+    // Advance past the first three epochs since epoch ids are special there.
+    env.node_runner(0).run_until_head_height(4 * epoch_length);
+
+    let head = env.node(0).head();
+    let head_block = env.node(0).block(head.last_block_hash);
+    let forged_height = head.height + far_horizon_height(epoch_length);
+    let forged_block =
+        forge_block_in_genesis_epoch(env.node(0).client(), &head_block, forged_height);
+
+    // The signatures on the forged block are valid for the genesis epoch, so
+    // the epoch check alone is what makes the chain reject its approvals.
+    let node = env.node(0);
+    let chain = &node.client().chain;
+    let result = chain.verify_header_approvals_without_ancestry(forged_block.header(), &head);
+    assert_matches!(result, Err(Error::EpochOutOfBounds(_)));
+
+    // Create a fictitious peer id for the adversary.
+    let adversary_key = SecretKey::from_seed(KeyType::ED25519, "adversary");
+    let adversary_id = PeerId::new(adversary_key.public_key());
+    let adversary = PeerInfo { id: adversary_id, addr: None, account_id: None };
+    env.shared_state.network_shared_state.mark_unresponsive(&adversary.id);
+
+    let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, 0);
+    relay_block_from_peer(&env.node_datas[0], &adversary, forged_block);
+    env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
+
+    assert!(env.node(0).head().height > head.height, "victim should keep following the chain");
+    assert!(
+        sync_history.borrow().iter().all(|status| status == "NoSync"),
+        "victim must not enter any sync phase after the old-epoch block, saw {:?}",
+        sync_history.borrow(),
+    );
+    assert!(
+        !env.test_loop.is_denylisted(&env.node_datas[0].identifier),
+        "victim must not be wiped"
+    );
+}
+
+/// `block` moved into the genesis epoch at `height`, on top of a parent nobody
+/// has. The genesis epoch's producer for `height` signs it, and every genesis
+/// block producer approves it.
+fn forge_block_in_genesis_epoch(client: &Client, block: &Block, height: BlockHeight) -> Arc<Block> {
+    let genesis_epoch_id = EpochId::default();
+    let epoch_info = client.epoch_manager.get_epoch_info(&genesis_epoch_id).unwrap();
+    let prev_hash = CryptoHash::hash_bytes(b"parent nobody has");
+    let prev_height = height - 1;
+    let approval_inner = ApprovalInner::Endorsement(prev_hash);
+    let approval_data = Approval::get_data_for_sig(&approval_inner, height);
+
+    // Approvals go in block producer settlement order, one per account.
+    let mut approvers: Vec<AccountId> = vec![];
+    for validator_id in epoch_info.block_producers_settlement() {
+        let account_id = epoch_info.get_validator(*validator_id).account_id().clone();
+        if !approvers.contains(&account_id) {
+            approvers.push(account_id);
+        }
+    }
+    let mut approvals = vec![];
+    for account_id in &approvers {
+        let signature = create_test_signer(account_id.as_str()).sign_bytes(&approval_data);
+        approvals.push(Some(Box::new(signature)));
+    }
+
+    let block_producer =
+        client.epoch_manager.get_block_producer(&genesis_epoch_id, height).unwrap();
+    let block_producer_signer = create_test_signer(block_producer.as_str());
+    let mut forged_block = block.clone();
+    forged_block.mut_header().set_height(height);
+    // The orphan checks compare the chunk mask with the chunks that are new at
+    // the block's height, and a mismatch marks the block invalid. None of the
+    // copied chunks is new at the raised height.
+    let chunk_mask: Vec<bool> =
+        forged_block.chunks().iter().map(|chunk| chunk.is_new_chunk()).collect();
+    let header = forged_block.mut_header();
+    header.set_chunk_mask(chunk_mask);
+    header.set_epoch_id(genesis_epoch_id);
+    header.set_prev_hash(prev_hash);
+    header.set_prev_height(prev_height);
+    header.set_approvals(approvals);
+    header.resign(&block_producer_signer);
+    Arc::new(forged_block)
+}
+
 /// One `PeerMessage::Block` from `peer`, as `NetworkState::handle_peer_message`
 /// models it: the network records the advertised height before any validation,
 /// and the block reaches the client.
 fn relay_block_from_peer(node: &NodeExecutionData, peer: &PeerInfo, block: Arc<Block>) {
-    Sender::<TestLoopNetworkBlockInfo>::from(node).send(TestLoopNetworkBlockInfo {
-        peer: peer.clone(),
-        block_header: block.header().clone(),
-    });
+    let peer = peer.clone();
+    let peer_id = peer.id.clone();
+    let block_info = TestLoopNetworkBlockInfo { peer, block_header: block.header().clone() };
+    Sender::<TestLoopNetworkBlockInfo>::from(node).send(block_info);
     let client_sender: ClientSenderForTestLoopNetwork = node.into();
-    drop(client_sender.block.send_async(
-        BlockResponse { block, peer_id: peer.id.clone(), was_requested: false }.span_wrap(),
-    ));
+    let block_response = BlockResponse { block, peer_id, was_requested: false };
+    let future = client_sender.block.send_async(block_response.span_wrap());
+    drop(future);
 }
 
 /// A block claiming `height` that no validator signed.
@@ -466,6 +579,78 @@ fn test_bootstrapping_node_syncs_despite_far_ahead_claim() {
     assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
     assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
+}
+
+// Scenario: a fresh node still trusts the genesis epoch, so a block forged with
+// genesis keys far past the tip proves its height to it. Once epoch sync moves
+// the trusted tip to a recent epoch, that height must stop counting. Otherwise
+// state sync's stale sync hash check acts on it and wipes the node, and once
+// synced the node would start syncing toward it.
+//
+// Setup:
+//   - 4 validators, epoch_length=10, 4 shards, chain past the epoch sync horizon
+//   - Add a fresh node and relay it a genesis-epoch block forged far past the
+//     tip, from a peer that never answers, before it epoch syncs
+//   - Let the full pipeline run, then keep the chain going
+#[test]
+fn test_bootstrapping_node_drops_height_proved_by_genesis_epoch() {
+    init_test_logger();
+
+    let epoch_length = 10;
+    let accounts = make_accounts(100);
+    let mut env = TestLoopBuilder::new()
+        .validators(4, 0)
+        .num_shards(4)
+        .epoch_length(epoch_length)
+        .add_user_accounts(&accounts, Balance::from_near(1_000_000))
+        .build();
+
+    execute_money_transfers(&mut env.test_loop, &env.node_datas, &accounts).unwrap();
+    env.node_runner(0).run_until_head_height(far_horizon_height(epoch_length));
+
+    let syncer_account = create_account_id("syncer");
+    let node_state = env
+        .node_state_builder()
+        .account_id(&syncer_account)
+        .config_modifier(|config| {
+            config.tracked_shards_config = TrackedShardsConfig::AllShards;
+            config.epoch_sync.epoch_sync_horizon_num_epochs = TEST_EPOCH_SYNC_HORIZON;
+            // The attacker advertises the highest height, so the node may ask
+            // it for the epoch sync proof first. This timeout lets it move on
+            // inside the test's deadline.
+            config.epoch_sync.timeout_for_epoch_sync = Duration::seconds(2);
+        })
+        .build();
+    let syncer_idx = env.add_node("syncer", node_state);
+
+    let head = env.node(0).head();
+    let head_block = env.node(0).block(head.last_block_hash);
+    let forged_height = head.height + 100 * epoch_length;
+    let forged_block =
+        forge_block_in_genesis_epoch(env.node(0).client(), &head_block, forged_height);
+    let attacker = PeerInfo {
+        id: PeerId::new(SecretKey::from_seed(KeyType::ED25519, "attacker").public_key()),
+        addr: None,
+        account_id: None,
+    };
+    env.shared_state.network_shared_state.mark_unresponsive(&attacker.id);
+    relay_block_from_peer(&env.node_datas[syncer_idx], &attacker, forged_block);
+
+    run_until_synced(&mut env.test_loop, &env.node_datas, syncer_idx, 0);
+    assert!(!env.test_loop.is_denylisted("syncer"), "syncer must not be wiped");
+
+    let synced_height = env.node(syncer_idx).head().height;
+    let sync_history = track_sync_status(&mut env.test_loop, &env.node_datas, syncer_idx);
+    env.node_runner(0).run_for_number_of_blocks(2 * epoch_length as usize);
+    assert!(
+        env.node(syncer_idx).head().height > synced_height,
+        "syncer should keep following the chain"
+    );
+    assert!(
+        sync_history.borrow().iter().all(|status| status == "NoSync"),
+        "synced node must not sync toward the forged height, saw {:?}",
+        sync_history.borrow(),
+    );
 }
 
 // Scenario: two peers advertise the same fabricated far-ahead height and never

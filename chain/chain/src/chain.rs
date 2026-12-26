@@ -4076,14 +4076,26 @@ impl Chain {
         self.invalid_blocks.contains(hash)
     }
 
-    /// Verifies that a header carries approvals from >2/3 of the stake of a
-    /// validator set we already know (current or next epoch). Errors if the
-    /// header's epoch is unknown (too far ahead to validate), the approvals fall
-    /// short, or the header is too old to carry a `prev_height` (V1/V2).
+    /// Check if the epoch_id can be considered trusted based on the trusted
+    /// tip. We only trust the current and the next epoch in order to mitigate
+    /// the risk from long-range attacks.
+    pub fn is_trusted_epoch(epoch_id: &EpochId, trusted_tip: &Tip) -> bool {
+        epoch_id == &trusted_tip.epoch_id || epoch_id == &trusted_tip.next_epoch_id
+    }
+
+    /// Verifies that a header carries approvals from >2/3 of the stake of the
+    /// epoch of `trusted_tip` or the next one. Errors if the header claims any
+    /// other epoch (see `is_trusted_epoch`), the approvals fall short, or the
+    /// header is too old to carry a `prev_height` (V1/V2).
     pub fn verify_header_approvals_without_ancestry(
         &self,
         header: &BlockHeader,
+        trusted_tip: &Tip,
     ) -> Result<(), Error> {
+        let epoch_id = header.epoch_id();
+        if !Self::is_trusted_epoch(epoch_id, trusted_tip) {
+            return Err(Error::EpochOutOfBounds(*epoch_id));
+        }
         // Producer signature first: the header hash covers the approvals, so a
         // header with any tampered approval dies after one signature check
         // instead of a full pass over ~100 approval signatures.
@@ -4095,7 +4107,6 @@ impl Chain {
             return Err(Error::Other("header too old to verify approvals without ancestry".into()));
         };
         let height = header.height();
-        let epoch_id = header.epoch_id();
         let approvals = header.approvals();
         let epoch_info = self.epoch_manager.get_epoch_info(epoch_id)?;
         verify_approvals_and_threshold_orphan(
