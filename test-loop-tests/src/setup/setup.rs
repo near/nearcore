@@ -171,14 +171,20 @@ pub fn setup_client(
     // Make sure this is the same as the account_id of the client to redirect the network messages properly.
     let peer_id = PeerId::new(create_test_signer(account_id.as_str()).public_key());
 
-    // Default per-task virtual delay for the test-loop spawner. Tests can
-    // override per `(account, task_name)` via `TestLoopBuilder::task_delay_fn`.
+    // Default per-task virtual delay for the async computation spawner. Futures
+    // have no delay by default. Tests can override both per `(account, task_name)`
+    // via `TestLoopBuilder::task_delay_fn`.
     const DEFAULT_TASK_DELAY: Duration = Duration::milliseconds(80);
     let task_delay_fn = task_delay_fn.clone();
     let acc = account_id.clone();
-    let task_delay = move |task_name: &str| {
-        task_delay_fn.as_ref().and_then(|f| f(&acc, task_name)).unwrap_or(DEFAULT_TASK_DELAY)
-    };
+    let custom_task_delay =
+        move |task_name: &str| task_delay_fn.as_ref().and_then(|f| f(&acc, task_name));
+    let future_spawner = Arc::new(test_loop.future_spawner_with_delay(identifier, {
+        let custom_task_delay = custom_task_delay.clone();
+        move |task_name| custom_task_delay(task_name).unwrap_or(Duration::ZERO)
+    }));
+    let task_delay =
+        move |task_name: &str| custom_task_delay(task_name).unwrap_or(DEFAULT_TASK_DELAY);
     let multi_spawner = AsyncComputationMultiSpawner::all_custom(Arc::new(
         test_loop.async_computation_spawner(identifier, task_delay.clone()),
     ));
@@ -201,7 +207,7 @@ pub fn setup_client(
         multi_spawner,
         partial_witness_adapter.as_multi_sender(),
         resharding_sender.as_multi_sender(),
-        Arc::new(test_loop.future_spawner(identifier)),
+        future_spawner.clone(),
         client_adapter.as_multi_sender(),
         client_adapter.as_multi_sender(),
         chunk_validation_client_sender.as_multi_sender(),
@@ -391,7 +397,7 @@ pub fn setup_client(
             chain_id: client_config.chain_id.clone(),
             hash: *client_actor.client.chain.genesis().hash(),
         },
-        Arc::new(test_loop.future_spawner(identifier)),
+        future_spawner.clone(),
     );
 
     let gc_actor = GCActor::new(
@@ -430,7 +436,7 @@ pub fn setup_client(
 
     let cloud_archival_writer_handle = create_cloud_archival_writer(
         test_loop.clock(),
-        Arc::new(test_loop.future_spawner(identifier)),
+        future_spawner.clone(),
         client_config.cloud_archival_writer.clone(),
         genesis.config.genesis_height,
         storage.hot_store,
@@ -549,7 +555,7 @@ pub fn setup_client(
         shard_tracker,
         runtime: runtime_adapter,
         validator: validator_signer,
-        future_spawner: Arc::new(test_loop.future_spawner(identifier)),
+        future_spawner,
     };
     let state_sync_dumper_handle = state_sync_dumper.start();
     let state_sync_dumper_handle = test_loop.data.register_data(state_sync_dumper_handle);

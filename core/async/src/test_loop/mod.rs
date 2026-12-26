@@ -224,7 +224,20 @@ impl TestLoopV2 {
 
     /// Returns a FutureSpawner that can be used to spawn futures into the loop.
     pub fn future_spawner(&self, identifier: &str) -> TestLoopFutureSpawner {
-        self.raw_pending_events_sender.for_identifier(identifier)
+        self.future_spawner_with_delay(identifier, |_| Duration::ZERO)
+    }
+
+    /// Like `future_spawner`, but the `artificial_delay` allows the test to determine an artificial
+    /// delay before a future starts running, based on the description it is spawned with.
+    pub fn future_spawner_with_delay(
+        &self,
+        identifier: &str,
+        artificial_delay: impl Fn(&str) -> Duration + Send + Sync + 'static,
+    ) -> TestLoopFutureSpawner {
+        TestLoopFutureSpawner::new(
+            self.raw_pending_events_sender.for_identifier(identifier),
+            artificial_delay,
+        )
     }
 
     /// Returns an AsyncComputationSpawner that can be used to spawn async computation into the
@@ -535,6 +548,34 @@ mod tests {
         // to wake each future as they become ready to run again. The code inside the futures
         // assert that the fake clock does indeed have the expected times.
         test_loop.run_for(Duration::seconds(30));
+        assert_eq!(finished.load(Ordering::Relaxed), 2);
+    }
+
+    // Tests that only the start of the futures with an artificial delay is delayed.
+    #[test]
+    fn test_future_spawner_with_delay() {
+        let mut test_loop = TestLoopV2::new();
+        let clock = test_loop.clock();
+        let start_time = clock.now();
+        let spawner = test_loop.future_spawner_with_delay("adhoc future spawner", |name| {
+            if name == "slow" { Duration::seconds(5) } else { Duration::ZERO }
+        });
+
+        let finished = Arc::new(AtomicUsize::new(0));
+        for (name, delay) in [("slow", Duration::seconds(5)), ("fast", Duration::ZERO)] {
+            let clock = clock.clone();
+            let finished = finished.clone();
+            spawner.spawn(name, async move {
+                assert_eq!(clock.now(), start_time + delay);
+                clock.sleep(Duration::seconds(1)).await;
+                assert_eq!(clock.now(), start_time + delay + Duration::seconds(1));
+                finished.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+
+        test_loop.run_for(Duration::seconds(3));
+        assert_eq!(finished.load(Ordering::Relaxed), 1);
+        test_loop.run_for(Duration::seconds(4));
         assert_eq!(finished.load(Ordering::Relaxed), 2);
     }
 }
