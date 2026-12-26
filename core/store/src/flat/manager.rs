@@ -246,6 +246,19 @@ impl FlatStorageManager {
         Some(FlatStorageChunkView::new(self.0.store.clone(), block_hash, flat_storage))
     }
 
+    /// Must be called after the store update from `save_flat_state_changes` for `block_hash`
+    /// is committed. If flat storage for `shard_uid` was registered between that lookup and
+    /// the commit, the delta went to disk only and `FlatStorage::new` did not see it, so load
+    /// it into the cache now (#16730). Holding `flat_storages` makes this atomic with
+    /// registration: if flat storage is not registered yet, `FlatStorage::new` runs later
+    /// and reads the committed delta from disk.
+    pub fn cache_committed_delta(&self, shard_uid: ShardUId, block_hash: &CryptoHash) {
+        let flat_storages = self.0.flat_storages.lock();
+        if let Some(flat_storage) = flat_storages.get(&shard_uid) {
+            flat_storage.cache_committed_delta(block_hash);
+        }
+    }
+
     // TODO (#7327): consider returning Result<FlatStorage, Error> when we expect flat storage to exist
     pub fn get_flat_storage_for_shard(&self, shard_uid: ShardUId) -> Option<FlatStorage> {
         let flat_storages = self.0.flat_storages.lock();

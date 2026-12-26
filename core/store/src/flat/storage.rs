@@ -70,6 +70,37 @@ impl FlatStorageInner {
         FlatStorageError::BlockNotSupported((self.flat_head.hash, *block_hash))
     }
 
+    /// Makes sure the delta for `block_hash` is in the cache, loading it from disk if
+    /// it was saved there but not cached (see #16730). Returns whether it is cached.
+    fn load_delta_from_disk(&mut self, block_hash: &CryptoHash) -> bool {
+        if self.deltas.contains_key(block_hash) {
+            return true;
+        }
+        let Some(metadata) = self
+            .store
+            .get_all_deltas_metadata(self.shard_uid)
+            .into_iter()
+            .find(|metadata| &metadata.block.hash == block_hash)
+        else {
+            return false;
+        };
+        if metadata.block.height <= self.flat_head.height {
+            return false;
+        }
+        let changes: CachedFlatStateChanges = if metadata.has_changes() {
+            match self.store.get_delta(self.shard_uid, *block_hash) {
+                Some(changes) => changes.into(),
+                None => return false,
+            }
+        } else {
+            Default::default()
+        };
+        self.deltas
+            .insert(*block_hash, CachedFlatStateDelta { metadata, changes: Arc::new(changes) });
+        self.update_delta_metrics();
+        true
+    }
+
     /// Gets changes for the given block and shard `self.shard_uid`, assuming that they must exist.
     fn get_block_changes(
         &self,
@@ -448,7 +479,8 @@ impl FlatStorage {
         let block_hash = block.hash;
         let block_height = block.height;
         tracing::debug!(target: "store", %shard_uid, %block_hash, %block_height, "adding block to flat storage");
-        if block.prev_hash != guard.flat_head.hash && !guard.deltas.contains_key(&block.prev_hash) {
+        if block.prev_hash != guard.flat_head.hash && !guard.load_delta_from_disk(&block.prev_hash)
+        {
             return Err(guard.create_block_not_supported_error(&block_hash));
         }
         let mut store_update = guard.store.store_update();
@@ -461,6 +493,11 @@ impl FlatStorage {
         guard.update_delta_metrics();
 
         Ok(store_update)
+    }
+
+    /// See `FlatStorageManager::cache_committed_delta`.
+    pub(crate) fn cache_committed_delta(&self, block_hash: &CryptoHash) {
+        self.0.write().load_delta_from_disk(block_hash);
     }
 
     /// Clears all State key-value pairs from flat storage.
@@ -704,6 +741,49 @@ mod tests {
         // Check that flat head can be moved to block 8.
         let flat_head_hash = chain.get_block_hash(8);
         assert_eq!(flat_storage.update_flat_head_impl(&flat_head_hash, false), Ok(()));
+    }
+
+    /// Regression test for #16730: flat storage is registered between the lookup in
+    /// `save_flat_state_changes` for block 1 and the commit of its store update.
+    /// Checks both the commit-time re-check and the `add_delta` fallback on their own.
+    #[test]
+    fn registration_between_save_and_commit() {
+        for recheck in [true, false] {
+            let chain = MockChain::linear_chain(3);
+            let shard_uid = ShardUId::single_shard();
+            let store = create_test_store().flat_store();
+            let manager = FlatStorageManager::new(store.clone());
+            let save = |height: BlockHeight| {
+                let block = chain.get_block(height);
+                manager.save_flat_state_changes(block.hash, block.prev_hash, height, shard_uid, &[])
+            };
+
+            // Lookup: flat storage is not registered, so block 1's delta is staged disk-only.
+            let store_update = save(1).unwrap();
+            // Registration flips before the commit lands.
+            let mut status_update = store.store_update();
+            status_update.set_flat_storage_status(
+                shard_uid,
+                FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: chain.get_block(0) }),
+            );
+            status_update.commit();
+            manager.create_flat_storage_for_shard(shard_uid).unwrap();
+            // Commit.
+            store_update.commit();
+
+            let flat_storage = manager.get_flat_storage_for_shard(shard_uid).unwrap();
+            let block1 = chain.get_block_hash(1);
+            if recheck {
+                manager.cache_committed_delta(shard_uid, &block1);
+                assert!(flat_storage.get_blocks_to_head(&block1).is_ok());
+            } else {
+                // The race is reproduced: block 1's delta is on disk but not cached.
+                assert!(flat_storage.get_blocks_to_head(&block1).is_err());
+            }
+            // The next block still sees block 1's delta.
+            save(2).unwrap().commit();
+            assert_eq!(flat_storage.get_blocks_to_head(&chain.get_block_hash(2)).unwrap().len(), 2);
+        }
     }
 
     // This tests basic use cases for FlatStorageChunkView and FlatStorage.
