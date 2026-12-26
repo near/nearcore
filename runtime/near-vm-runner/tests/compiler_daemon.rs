@@ -13,9 +13,14 @@ use near_vm_runner::logic::errors::CompilationError;
 use near_vm_runner::logic::errors::VMRunnerError;
 use near_vm_runner::prepare;
 #[cfg(feature = "test_features")]
-use near_vm_runner::{ContractCode, MockContractRuntimeCache, precompile_contract};
+use near_vm_runner::{
+    ContractCode, ContractRuntimeCache, MockContractRuntimeCache, precompile_contract,
+    precompile_contract_with_priority,
+};
 use std::env;
 use std::sync::Arc;
+#[cfg(feature = "test_features")]
+use std::thread::{sleep, spawn};
 #[cfg(feature = "test_features")]
 use std::time::{Duration, Instant};
 
@@ -45,7 +50,8 @@ mod compiler_daemon {
         priority: CompilePriority,
         version: protocol::WasmtimeVersion,
     ) -> Result<Result<Vec<u8>, CompilationError>, VMRunnerError> {
-        implementation::compile_in_subprocess(prepared_code, limit_config, priority, version)
+        let priority = SharedPriority::new(priority);
+        implementation::compile_in_subprocess(prepared_code, limit_config, &priority, version)
     }
 }
 
@@ -81,6 +87,8 @@ fn main() {
     test_invalid_wasm();
     test_parallel_compilation();
     test_mixed_priority_compilation();
+    #[cfg(feature = "test_features")]
+    test_blocked_caller_raises_priority_of_pending_compilation();
     #[cfg(feature = "test_features")]
     test_worker_timeout_is_unknown_compilation_error();
     #[cfg(feature = "test_features")]
@@ -242,6 +250,58 @@ fn test_mixed_priority_compilation() {
         .collect();
     for h in handles {
         h.join().unwrap();
+    }
+}
+
+/// A caller that needs a contract which a less urgent caller is already
+/// compiling shares that compilation. While the compilation waits for a worker,
+/// it must do so with the priority of the more urgent caller.
+#[cfg(feature = "test_features")]
+fn test_blocked_caller_raises_priority_of_pending_compilation() {
+    use CompilePriority::{Background, Critical, Interactive};
+
+    let config = Arc::new(test_config());
+    for (first, second) in
+        [(Background, Critical), (Background, Interactive), (Interactive, Critical)]
+    {
+        let cache = MockContractRuntimeCache::default();
+        let precompile = |export, priority| {
+            let wat = format!(r#"(module (func (export "{export}")))"#);
+            let code = ContractCode::new(wat::parse_str(&wat).unwrap(), None);
+            let (config, cache) = (Arc::clone(&config), cache.handle());
+            spawn(move || {
+                precompile_contract_with_priority(&code, config, Some(cache.as_ref()), priority)
+                    .unwrap()
+                    .unwrap();
+            })
+        };
+
+        // Without a free worker, the first caller keeps the compilation lock
+        // while it waits, and the second caller blocks on that lock. Another
+        // contract waits in the same queue and must keep its priority.
+        let workers = compiler_daemon::occupy_all_workers();
+        let other_contract = precompile("other", first);
+        wait_until(|| compiler_daemon::waiting_callers(first) == 1);
+        let first_caller = precompile("main", first);
+        wait_until(|| compiler_daemon::waiting_callers(first) == 2);
+        let second_caller = precompile("main", second);
+        wait_until(|| compiler_daemon::waiting_callers(second) == 1);
+        assert_eq!(compiler_daemon::waiting_callers(first), 1);
+
+        workers.release();
+        for caller in [other_contract, first_caller, second_caller] {
+            caller.join().unwrap();
+        }
+        assert_eq!(cache.put_count(), 2, "should have compiled each contract once");
+    }
+}
+
+#[cfg(feature = "test_features")]
+fn wait_until(condition: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !condition() {
+        assert!(started.elapsed() < Duration::from_secs(10), "condition not reached in time");
+        sleep(Duration::from_millis(1));
     }
 }
 

@@ -17,11 +17,12 @@ mod watchdog;
 pub use child::daemon_main;
 #[cfg(feature = "test_features")]
 pub use parent::{
-    WorkerPoolState, set_test_action_for_next_request, spawned_worker_high_water, worker_pool_state,
+    OccupiedWorkers, WorkerPoolState, occupy_all_workers, set_test_action_for_next_request,
+    spawned_worker_high_water, waiting_callers, worker_pool_state,
 };
 pub use parent::{
-    compile_in_subprocess, is_daemon_configured, set_daemon_binary, set_daemon_pool_size,
-    start_daemon,
+    SharedPriority, compile_in_subprocess, is_daemon_configured, set_daemon_binary,
+    set_daemon_pool_size, start_daemon,
 };
 use std::time::Duration;
 
