@@ -1,90 +1,186 @@
 use super::{
     INCREASED_EPOCH_LENGTH, TWO_RESHARDINGS_EPOCH_LENGTH, TestReshardingParametersBuilder,
-    test_resharding_v3_base,
+    account_in_right_child,
 };
-use crate::utils::resharding::fork_before_resharding_block;
+use crate::utils::resharding::AccountDeletedAfterSplit;
+use near_client::client_actor::AdvProduceBlockHeightSelection;
+use near_o11y::testonly::init_test_logger;
 use std::collections::HashMap;
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3() {
-    test_resharding_v3_base(TestReshardingParametersBuilder::default().build());
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default().build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_two_independent_splits() {
+    init_test_logger();
     let second_resharding_boundary_account = "account2".parse().unwrap();
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .second_resharding_boundary_account(Some(second_resharding_boundary_account))
-            // TODO(resharding) Adjust temporary account test to work with two reshardings.
-            .disable_temporary_account_test(true)
-            .epoch_length(TWO_RESHARDINGS_EPOCH_LENGTH)
-            .build(),
-    );
+
+    // TODO(resharding) Adjust the deleted account check to work with two reshardings.
+    let mut test = TestReshardingParametersBuilder::default()
+        .second_resharding_boundary_account(Some(second_resharding_boundary_account))
+        .epoch_length(TWO_RESHARDINGS_EPOCH_LENGTH)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_drop_chunks_before() {
-    let chunk_ranges_to_drop = HashMap::from([(1, -2..0)]);
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .chunk_ranges_to_drop(chunk_ranges_to_drop)
-            .epoch_length(INCREASED_EPOCH_LENGTH)
-            .build(),
-    );
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .chunk_ranges_to_drop(HashMap::from([(1, -2..0)]))
+        .epoch_length(INCREASED_EPOCH_LENGTH)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_drop_chunks_after() {
-    let chunk_ranges_to_drop = HashMap::from([(2, 0..2)]);
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .chunk_ranges_to_drop(chunk_ranges_to_drop)
-            .build(),
-    );
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .chunk_ranges_to_drop(HashMap::from([(2, 0..2)]))
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_drop_chunks_before_and_after() {
-    let chunk_ranges_to_drop = HashMap::from([(0, -2..2)]);
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .chunk_ranges_to_drop(chunk_ranges_to_drop)
-            .epoch_length(INCREASED_EPOCH_LENGTH)
-            .build(),
-    );
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .chunk_ranges_to_drop(HashMap::from([(0, -2..2)]))
+        .epoch_length(INCREASED_EPOCH_LENGTH)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_drop_chunks_all() {
-    let chunk_ranges_to_drop = HashMap::from([(0, -1..2), (1, -3..0), (2, 0..3), (3, 0..1)]);
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .chunk_ranges_to_drop(chunk_ranges_to_drop)
-            .epoch_length(INCREASED_EPOCH_LENGTH)
-            .build(),
-    );
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .chunk_ranges_to_drop(HashMap::from([(0, -1..2), (1, -3..0), (2, 0..3), (3, 0..1)]))
+        .epoch_length(INCREASED_EPOCH_LENGTH)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
 #[test]
 fn slow_test_resharding_v3_resharding_block_in_fork() {
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .num_clients(1)
-            .num_producers(1)
-            .num_validators(0)
-            .num_rpcs(0)
-            .num_archivals(0)
-            .add_loop_action(fork_before_resharding_block(false, 3))
-            .build(),
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .num_clients(1)
+        .num_producers(1)
+        .num_validators(0)
+        .num_rpcs(0)
+        .num_archivals(0)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    // Fork the chain at the last block of the old shard layout.
+    let resharding_height = test.run_until_resharding_block();
+    let num_blocks_to_produce = 3;
+    let only_valid_blocks = true;
+    test.env.node_mut(0).client_actor().adv_produce_blocks_on(
+        num_blocks_to_produce,
+        only_valid_blocks,
+        // To avoid double signing skip already produced height.
+        AdvProduceBlockHeightSelection::SelectedHeightOnSelectedBlock {
+            produced_block_height: resharding_height + 1,
+            base_block_height: resharding_height - 1,
+        },
     );
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
@@ -93,16 +189,42 @@ fn slow_test_resharding_v3_resharding_block_in_fork() {
 // Two double signed blocks B(height=15) and B'(height=15) processed in the order B -> B'.
 // In this scenario the chain discards the resharding at B' and performs resharding at B.
 fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .num_clients(1)
-            .num_producers(1)
-            .num_validators(0)
-            .num_rpcs(0)
-            .num_archivals(0)
-            .add_loop_action(fork_before_resharding_block(true, 1))
-            .build(),
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .num_clients(1)
+        .num_producers(1)
+        .num_validators(0)
+        .num_rpcs(0)
+        .num_archivals(0)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    // Fork the chain at the last block of the old shard layout.
+    let resharding_height = test.run_until_resharding_block();
+    let num_blocks_to_produce = 1;
+    let only_valid_blocks = true;
+    test.env.node_mut(0).client_actor().adv_produce_blocks_on(
+        num_blocks_to_produce,
+        only_valid_blocks,
+        // In the double signing scenario we want a new block on top of prev block, with
+        // consecutive height.
+        AdvProduceBlockHeightSelection::NextHeightOnSelectedBlock {
+            base_block_height: resharding_height - 1,
+        },
     );
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }
 
 #[ignore_spice("TODO(spice-test, spice-resharding)")]
@@ -112,14 +234,40 @@ fn slow_test_resharding_v3_double_sign_resharding_block_first_fork() {
 // processed in the order B -> B' -> C.
 // In this scenario the chain discards the reshardings at B and B' and performs resharding at C.
 fn slow_test_resharding_v3_double_sign_resharding_block_last_fork() {
-    test_resharding_v3_base(
-        TestReshardingParametersBuilder::default()
-            .num_clients(1)
-            .num_producers(1)
-            .num_validators(0)
-            .num_rpcs(0)
-            .num_archivals(0)
-            .add_loop_action(fork_before_resharding_block(true, 3))
-            .build(),
+    init_test_logger();
+    let deleted_account = AccountDeletedAfterSplit::new(account_in_right_child());
+
+    let mut test = TestReshardingParametersBuilder::default()
+        .num_clients(1)
+        .num_producers(1)
+        .num_validators(0)
+        .num_rpcs(0)
+        .num_archivals(0)
+        .build_test();
+    let trie_sanity_checks = test.trie_sanity_checks();
+
+    test.wait_for_setup_transactions(&[
+        deleted_account.submit_create_transaction(&test.env, &test.request_node_account_id)
+    ]);
+    test.on_each_request_node_block(deleted_account.block_action());
+    test.add_default_checks(&trie_sanity_checks);
+
+    // Fork the chain at the last block of the old shard layout.
+    let resharding_height = test.run_until_resharding_block();
+    let num_blocks_to_produce = 3;
+    let only_valid_blocks = true;
+    test.env.node_mut(0).client_actor().adv_produce_blocks_on(
+        num_blocks_to_produce,
+        only_valid_blocks,
+        // In the double signing scenario we want a new block on top of prev block, with
+        // consecutive height.
+        AdvProduceBlockHeightSelection::NextHeightOnSelectedBlock {
+            base_block_height: resharding_height - 1,
+        },
     );
+
+    test.run_until_resharding_mapping_removed();
+
+    trie_sanity_checks.assert_all_epochs_checked(&test.request_node());
+    deleted_account.assert_deleted_and_state_garbage_collected();
 }

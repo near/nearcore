@@ -57,6 +57,12 @@ pub struct TestLoopNode<'a> {
 }
 
 impl<'a> TestLoopNode<'a> {
+    /// Whether the test loop still runs this node's events, i.e. it was not killed and did not
+    /// shut down.
+    pub fn is_live(&self) -> bool {
+        !self.data.is_denylisted(&self.node_data.identifier)
+    }
+
     pub fn client(&self) -> &'a Client {
         let handle = self.node_data.client_sender.actor_handle();
         &self.data.get(&handle).client
@@ -273,6 +279,15 @@ impl<'a> TestLoopNode<'a> {
             panic!("unexpected query response type")
         };
         Ok(account_view.amount)
+    }
+
+    /// Runs `query` against the state at `height`, which the node may no longer have.
+    pub fn runtime_query_at_height(
+        &self,
+        height: BlockHeight,
+        query: QueryRequest,
+    ) -> Result<QueryResponse, QueryError> {
+        self.runtime_query_with_reference(BlockReference::BlockId(BlockId::Height(height)), query)
     }
 
     pub fn view_account_query(&self, account_id: &AccountId) -> Result<AccountView, QueryError> {

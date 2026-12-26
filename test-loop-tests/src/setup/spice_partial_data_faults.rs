@@ -6,6 +6,7 @@ use crate::setup::peer_manager_actor::{HandlerResult, TestLoopNetworkSharedState
 use crate::setup::state::{NETWORK_DELAY, NodeExecutionData};
 use near_async::messaging::CanSend as _;
 use near_async::test_loop::data::TestLoopData;
+use near_async::test_loop::identifier::Identifier;
 use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::Duration;
 use near_client::spice::data_distributor_actor::SpiceDataDistributorActor;
@@ -82,7 +83,7 @@ impl SpiceDataKind {
 /// Where the handler delivers the faulty copies it makes, and which nodes already have it.
 #[derive(Default)]
 struct SpicePartialDataFaultWiring {
-    installed_for: HashSet<String>,
+    installed_for: HashSet<Identifier>,
     senders: HashMap<AccountId, TestLoopSender<SpiceDataDistributorActor>>,
 }
 

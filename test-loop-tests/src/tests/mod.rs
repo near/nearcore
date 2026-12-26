@@ -6,6 +6,7 @@ mod block_challenges;
 mod block_chunk_signature;
 mod block_corruption;
 mod block_header_v7_before_spice;
+mod block_observers;
 mod bug_repro;
 mod cache_warming;
 mod catching_up;
