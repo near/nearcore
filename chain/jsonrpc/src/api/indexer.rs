@@ -38,7 +38,8 @@ impl RpcFrom<GetProtocolConfigError> for RpcIndexerBlockError {
 
 impl RpcFrom<FailedToFetchData> for RpcIndexerBlockError {
     fn rpc_from(error: FailedToFetchData) -> Self {
-        let FailedToFetchData::String(error_message) = error;
+        let (FailedToFetchData::Retriable(error_message)
+        | FailedToFetchData::NonRetriable(error_message)) = error;
         Self::DataUnavailable { error_message }
     }
 }

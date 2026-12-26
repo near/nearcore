@@ -21,7 +21,7 @@ impl IndexerClientFetcher {
         self.sender
             .send_async(Status { is_health_check: false, detailed: false }.span_wrap())
             .await?
-            .map_err(|err| FailedToFetchData::String(err.to_string()))
+            .map_err(|err| FailedToFetchData::Retriable(err.to_string()))
     }
 }
 
