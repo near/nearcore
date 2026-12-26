@@ -5,10 +5,15 @@
 use crate::setup::builder::TestLoopBuilder;
 use crate::setup::network_rules::NetworkRequestsMatcher;
 use near_async::time::Duration;
-use near_network::types::NetworkRequests;
+use near_network::types::{
+    AccountIdOrPeerTrackingShard, NetworkRequests, PartialEncodedChunkRequestMsg,
+};
 use near_o11y::testonly::init_test_logger;
-use near_primitives::types::AccountId;
+use near_primitives::hash::hash;
+use near_primitives::sharding::ChunkHash;
+use near_primitives::types::{AccountId, ShardId};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 fn approvals() -> NetworkRequestsMatcher {
@@ -163,8 +168,9 @@ fn test_drop_messages_to_node() {
     assert_eq!(received.matched(), sent_by_others, "a block of node 1 or 2 missed node 3");
 }
 
-/// Node 3 is cut off from the others, both ways, answers included, so it cannot fetch the
-/// blocks it missed either. Once reconnected it catches up.
+/// Node 3's direct links to the others are cut, both ways, so it gets no blocks and cannot fetch
+/// the ones it missed either. Once reconnected it catches up. Routed messages such as chunk part
+/// requests still get through, see `disconnect`.
 #[test]
 fn test_disconnect_node() {
     init_test_logger();
@@ -179,4 +185,52 @@ fn test_disconnect_node() {
     disconnected.remove();
     env.node_runner(0).run_for_number_of_blocks(5);
     assert_eq!(env.node(3).head().height, env.node(0).head().height);
+}
+
+/// A chunk part request and its answer get past a cut link, but not past a rule that matches the
+/// request.
+#[test]
+fn test_routed_request_passes_cut_link_but_not_matching_rule() {
+    init_test_logger();
+    let mut env = TestLoopBuilder::new().validators(4, 0).build();
+    let node1 = env.node_datas[1].account_id.clone();
+
+    // No node has this chunk, so only the requests sent below match. Node 1 answers with no parts.
+    let chunk_hash = ChunkHash(hash(b"unknown chunk"));
+    let request = NetworkRequests::PartialEncodedChunkRequest {
+        target: AccountIdOrPeerTrackingShard {
+            account_id: Some(node1.clone()),
+            prefer_peer: false,
+            shard_id: ShardId::new(0),
+            only_archival: false,
+            min_height: 0,
+        },
+        request: PartialEncodedChunkRequestMsg {
+            chunk_hash: chunk_hash.clone(),
+            part_ords: vec![0],
+            tracking_shards: HashSet::new(),
+        },
+        create_time: env.test_loop.clock().now(),
+    };
+    let requested_hash = chunk_hash.clone();
+    let requests = NetworkRequestsMatcher::new(move |request| {
+        matches!(request, NetworkRequests::PartialEncodedChunkRequest { request, .. }
+            if request.chunk_hash == requested_hash)
+    });
+    let answers = NetworkRequestsMatcher::new(move |request| {
+        matches!(request, NetworkRequests::PartialEncodedChunkResponse { response, .. }
+            if response.chunk_hash == chunk_hash)
+    });
+    let answered = env.node_network(0).observe_incoming(answers, |_| {});
+
+    env.node_network(0).disconnect(&[node1]);
+    env.node_network(0).send(request.clone());
+    env.node_runner(2).run_for_number_of_blocks(2);
+    assert_eq!(answered.matched(), 1, "the request or its answer did not get past the cut link");
+
+    let dropped = env.node_network(1).drop_incoming(requests);
+    env.node_network(0).send(request);
+    env.node_runner(2).run_for_number_of_blocks(2);
+    assert_eq!(dropped.matched(), 1, "node 1's rule did not see the request");
+    assert_eq!(answered.matched(), 1, "node 1 got a request its rule drops");
 }

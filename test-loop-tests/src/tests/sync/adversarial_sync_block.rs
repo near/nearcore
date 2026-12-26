@@ -1,8 +1,9 @@
 use super::util::{TEST_EPOCH_SYNC_HORIZON, far_horizon_height};
 use crate::setup::builder::TestLoopBuilder;
-use crate::setup::peer_manager_actor::{HandlerResult, Outgoing};
+use crate::setup::peer_manager_actor::HandlerResult;
 use crate::utils::account::create_account_id;
 use crate::utils::certification::assert_certification_kept_up;
+use crate::utils::execution::assert_execution_kept_up;
 use crate::utils::transactions::{execute_money_transfers, make_accounts};
 use near_async::futures::{FutureSpawner, FutureSpawnerExt};
 use near_async::messaging::CanSendAsync;
@@ -129,7 +130,7 @@ fn test_forged_sync_block_body_is_rejected() {
                 if Some(hash) == *sync_hash.lock() && !forged_once.swap(true, Ordering::SeqCst) =>
             {
                 let my_peer_id = network_shared_state.account_to_peer_id(&victim_account_id);
-                let answer = Outgoing::without_request(peer_id.clone());
+                let answer = outgoing.answer(peer_id.clone());
                 let responder = network_shared_state
                     .senders_for_peer(&answer, &my_peer_id)
                     .client_sender
@@ -189,7 +190,6 @@ fn test_forged_sync_block_body_is_rejected() {
         !forgery_stored.load(Ordering::SeqCst),
         "forged sync block was kept as the sync block under the honest hash {sync_hash}"
     );
-    // TODO(spice-test): the test network delivers spice data over direct links only, so once the
-    // victim bans the forging peer it misses that producer's receipt proofs and stops executing.
+    assert_execution_kept_up(&env);
     assert_certification_kept_up(&env);
 }
