@@ -938,12 +938,8 @@ fn collect_new_chunk_kvs(
         kvs.get_mut(&DBCol::Transactions).unwrap().insert(key, value.to_vec());
     }
     let processed_key = get_block_shard_id(block_hash, shard_id);
-    let processed_row = writer.get(DBCol::ProcessedReceiptIds, &processed_key);
     let processed: Vec<ProcessedReceiptMetadata> =
-        processed_row.as_ref().map(|value| Vec::try_from_slice(value).unwrap()).unwrap_or_default();
-    if let Some(value) = processed_row {
-        kvs.get_mut(&DBCol::ProcessedReceiptIds).unwrap().insert(processed_key, value.to_vec());
-    }
+        writer.get_ser(DBCol::ProcessedReceiptIds, &processed_key).unwrap_or_default();
     collect_receipt_kvs(writer, kvs, &chunk, &processed);
     // `TransactionResultForBlock` is keyed by outcome id followed by the block hash, so
     // its rows are reached through this shard's own `OutcomeIds` row.
@@ -1085,6 +1081,7 @@ fn writer_kvs(
             DBCol::IncomingReceipts,
             DBCol::OutgoingReceipts,
             DBCol::OutcomeIds,
+            DBCol::ProcessedReceiptIds,
             DBCol::StateChanges,
         ] {
             for (key, value) in writer.iter_prefix(col, block_hash.as_ref()) {
