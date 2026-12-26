@@ -20,6 +20,7 @@ use near_primitives::trie_key::trie_key_parsers::{
 };
 use near_primitives::types::{AccountId, BlockHeight};
 use near_store::adapter::StoreAdapter;
+use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::flat_store::{FlatStoreAdapter, FlatStoreUpdateAdapter};
 use near_store::flat::{
     BlockInfo, FlatHeadHold, FlatStateChanges, FlatStorageReadyStatus,
@@ -27,7 +28,7 @@ use near_store::flat::{
     FlatStorageReshardingStatus, FlatStorageStatus, ParentSplitParameters,
 };
 use near_store::{ShardUId, StorageError};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{Debug, Formatter};
 use std::iter;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub struct FlatStorageResharder {
     handle: ReshardingHandle,
     /// Configuration for resharding.
     resharding_config: MutableConfigValue<ReshardingConfig>,
+    /// TEST ONLY. Stops resharding after a configured batch count in a phase.
+    #[cfg(feature = "test_features")]
+    test_interrupt: super::types::ReshardingTestInterrupt,
 }
 
 impl FlatStorageResharder {
@@ -71,7 +75,19 @@ impl FlatStorageResharder {
         controller: ReshardingHandle,
         resharding_config: MutableConfigValue<ReshardingConfig>,
     ) -> Self {
-        Self { epoch_manager, runtime, handle: controller, resharding_config }
+        Self {
+            epoch_manager,
+            runtime,
+            handle: controller,
+            resharding_config,
+            #[cfg(feature = "test_features")]
+            test_interrupt: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "test_features")]
+    pub(crate) fn set_test_interrupt(&mut self, interrupt: super::types::ReshardingTestInterrupt) {
+        self.test_interrupt = interrupt;
     }
 
     /// TEST ONLY. Sets child shard flat storage statuses to `CreatingChild` without
@@ -151,17 +167,18 @@ impl FlatStorageResharder {
         }
 
         // Process both children in an interleaved manner
+        self.run_catchup_task(parent_shard, &[left_child_shard, right_child_shard]);
+    }
+
+    fn run_catchup_task(&self, parent_shard: ShardUId, shards: &[ShardUId]) {
         set_resharding_status(&parent_shard, ReshardingStatus::CatchingUp);
-        match self.shard_catchup_task_interleaved(&[left_child_shard, right_child_shard]) {
+        match self.shard_catchup_task_interleaved(shards) {
             FlatStorageReshardingTaskResult::Failed => {
                 set_resharding_status(&parent_shard, ReshardingStatus::Failed);
                 panic!("impossible to recover from a flat storage shard catchup failure!")
             }
-            FlatStorageReshardingTaskResult::Successful { .. } => {
-                // Success: All good!
-            }
+            FlatStorageReshardingTaskResult::Successful { .. } => {}
             FlatStorageReshardingTaskResult::Cancelled => {
-                // The task has been cancelled. Nothing else to do.
                 set_resharding_status(&parent_shard, ReshardingStatus::Cancelled);
             }
         }
@@ -193,31 +210,50 @@ impl FlatStorageResharder {
             }
             FlatStorageReshardingStatus::SplittingParent(status) => {
                 let parent_shard_uid = shard_uid;
+                let flat_storage_manager = self.runtime.get_flat_storage_manager();
+                let child_statuses = [status.left_child_shard, status.right_child_shard]
+                    .map(|child| (child, flat_storage_manager.get_flat_storage_status(child)));
+                let is_ready = |s: &FlatStorageStatus| matches!(s, FlatStorageStatus::Ready(_));
+                let is_catching_up = |s: &FlatStorageStatus| {
+                    matches!(
+                        s,
+                        FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(_))
+                    )
+                };
 
-                // Check if children's flat storages are already in Ready status to skip flat storage resharding
-                // and go directly to Trie resharding.
-                let all_children_done = [status.left_child_shard, status.right_child_shard]
-                    .iter()
-                    .all(|&child_shard| {
-                        matches!(
-                            self.runtime
-                                .get_flat_storage_manager()
-                                .get_flat_storage_status(child_shard),
-                            FlatStorageStatus::Ready(_)
-                        )
-                    });
-
-                if all_children_done {
+                // Check if children's flat storages are already in Ready status to skip flat
+                // storage resharding and go directly to Trie resharding.
+                if child_statuses.iter().all(|(_, s)| is_ready(s)) {
                     tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "all children shards are ready, skipping resharding");
                     return;
-                } else {
-                    tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "resuming flat storage shard split");
-                    // On resume, flat storage status is already set correctly and read from DB.
-                    // Thus, we don't need to care about cancelling other existing resharding events.
-                    // Children are not both ready, so we need to clean them and restart resharding.
-                    self.clean_children_shards(&status);
-                    self.start_resharding_blocking_impl(parent_shard_uid, status);
                 }
+
+                // If the flat storage split already finished and committed `CatchingUp` for both
+                // children, resume catch-up for the unfinished children without wiping them or
+                // re-running the split (deltas up to each child's current flat head were already removed).
+                if child_statuses.iter().all(|(_, s)| is_ready(s) || is_catching_up(s)) {
+                    let catching_up_shards: Vec<_> = child_statuses
+                        .into_iter()
+                        .filter_map(|(child, s)| is_catching_up(&s).then_some(child))
+                        .collect();
+                    tracing::info!(
+                        target: "resharding",
+                        ?parent_shard_uid,
+                        ?catching_up_shards,
+                        "resuming flat storage shard catchup from SplittingParent"
+                    );
+                    self.run_catchup_task(parent_shard_uid, &catching_up_shards);
+                    return;
+                }
+
+                assert!(
+                    !child_statuses.iter().any(|(_, s)| is_ready(s) || is_catching_up(s)),
+                    "cannot wipe children and restart flat storage split when a child shard is already Ready or CatchingUp: {child_statuses:?}"
+                );
+                tracing::info!(target: "resharding", ?parent_shard_uid, ?status, "resuming flat storage shard split");
+                // Children are not both past split, so clean partial split values and restart.
+                self.clean_children_shards(&status);
+                self.start_resharding_blocking_impl(parent_shard_uid, status);
             }
             FlatStorageReshardingStatus::CatchingUp(_) => {
                 tracing::info!(target: "resharding", ?shard_uid, ?resharding_status, "resuming flat storage shard catchup");
@@ -409,6 +445,11 @@ impl FlatStorageResharder {
             if iter_exhausted {
                 return FlatStorageReshardingTaskResult::Successful { num_batches_done };
             }
+            #[cfg(feature = "test_features")]
+            self.test_interrupt.on_batch_completed(
+                super::types::ReshardingTestInterruptPhase::FlatStorageSplit,
+                &self.handle,
+            );
             if self.handle.0.is_cancelled() {
                 return FlatStorageReshardingTaskResult::Cancelled;
             }
@@ -594,6 +635,11 @@ impl FlatStorageResharder {
             {
                 Ok(ShardCatchupBatchResult::BatchCompleted) => {
                     total_batches += 1;
+                    #[cfg(feature = "test_features")]
+                    self.test_interrupt.on_batch_completed(
+                        super::types::ReshardingTestInterruptPhase::FlatStorageCatchUp,
+                        &self.handle,
+                    );
                     // Re-add to back of queue for next round.
                     shard_queue.push_back(current_idx);
                 }
@@ -631,10 +677,7 @@ impl FlatStorageResharder {
             }
             ShardCatchupPhase::Finalizing => {
                 let flat_head = state.flat_head.as_ref().unwrap();
-                let chain_store = self.runtime.store().chain_store();
-                let header = chain_store.get_block_header(&flat_head.hash)?;
-                let tip = Tip::from_header(&header);
-                self.shard_catchup_finalize_storage(state.shard_uid, &tip, metrics)?;
+                self.shard_catchup_finalize_storage(state.shard_uid, flat_head, metrics)?;
                 state.phase = ShardCatchupPhase::Completed;
                 Ok(ShardCatchupBatchResult::ShardCompleted)
             }
@@ -651,7 +694,7 @@ impl FlatStorageResharder {
     /// or `None` if more deltas remain to be processed.
     fn process_delta_batch(
         &self,
-        state: &ShardCatchupState,
+        state: &mut ShardCatchupState,
         metrics: &FlatStorageReshardingShardCatchUpMetrics,
     ) -> Result<Option<BlockInfo>, Error> {
         let catch_up_blocks = self.resharding_config.get().catch_up_blocks;
@@ -706,13 +749,14 @@ impl FlatStorageResharder {
                 break;
             }
 
-            let next_hash = chain_store.get_next_block_hash(&flat_head.hash)?;
-            let next_header = chain_store.get_block_header(&next_hash)?;
-            flat_head = BlockInfo {
-                hash: *next_header.hash(),
-                height: next_header.height(),
-                prev_hash: *next_header.prev_hash(),
-            };
+            flat_head = Self::next_catchup_block(
+                shard_uid,
+                &flat_head,
+                &chain_final_head,
+                &chain_store,
+                &store,
+                &mut state.fallback_path,
+            )?;
 
             if let Some(changes) = store.get_delta(shard_uid, flat_head.hash) {
                 merged_changes.merge(changes);
@@ -739,6 +783,95 @@ impl FlatStorageResharder {
         }
     }
 
+    fn next_catchup_block(
+        shard_uid: ShardUId,
+        flat_head: &BlockInfo,
+        chain_final_head: &Tip,
+        chain_store: &ChainStoreAdapter,
+        flat_store: &FlatStoreAdapter,
+        fallback_path: &mut VecDeque<BlockInfo>,
+    ) -> Result<BlockInfo, Error> {
+        if let Ok(next_hash) = chain_store.get_next_block_hash(&flat_head.hash) {
+            if let Ok(next_header) = chain_store.get_block_header(&next_hash) {
+                fallback_path.clear();
+                return Ok(BlockInfo {
+                    hash: *next_header.hash(),
+                    height: next_header.height(),
+                    prev_hash: *next_header.prev_hash(),
+                });
+            }
+        }
+
+        if fallback_path.front().is_some_and(|block| block.prev_hash == flat_head.hash) {
+            return Ok(fallback_path.pop_front().unwrap());
+        }
+
+        *fallback_path = Self::build_catchup_path_from_deltas(
+            shard_uid,
+            flat_head,
+            chain_final_head.last_block_hash,
+            chain_store,
+            flat_store,
+        )?;
+        fallback_path.pop_front().ok_or_else(|| {
+            Error::Other(format!(
+                "empty catchup path from flat head {} to final head {} for shard {}",
+                flat_head.hash, chain_final_head.last_block_hash, shard_uid
+            ))
+        })
+    }
+
+    fn build_catchup_path_from_deltas(
+        shard_uid: ShardUId,
+        flat_head: &BlockInfo,
+        target_hash: CryptoHash,
+        chain_store: &ChainStoreAdapter,
+        flat_store: &FlatStoreAdapter,
+    ) -> Result<VecDeque<BlockInfo>, Error> {
+        let deltas_by_hash: HashMap<CryptoHash, BlockInfo> = flat_store
+            .get_all_deltas_metadata(shard_uid)
+            .into_iter()
+            .filter(|meta| meta.block.height > flat_head.height)
+            .map(|meta| (meta.block.hash, meta.block))
+            .collect();
+
+        let mut reversed_path = Vec::new();
+        let mut curr = target_hash;
+        let mut last_height: Option<BlockHeight> = None;
+        while curr != flat_head.hash {
+            let info = deltas_by_hash.get(&curr).copied().or_else(|| {
+                chain_store.get_block_header(&curr).ok().map(|header| BlockInfo {
+                    hash: *header.hash(),
+                    height: header.height(),
+                    prev_hash: *header.prev_hash(),
+                })
+            });
+            let Some(info) = info else {
+                return Err(Error::DBNotFoundErr(format!(
+                    "missing block header and flat delta metadata for block {} in shard {} while catching up from {}",
+                    curr, shard_uid, flat_head.hash
+                )));
+            };
+            if last_height.is_some_and(|h| info.height >= h) {
+                return Err(Error::Other(format!(
+                    "non-decreasing block height at {} ({}) while catching up shard {}",
+                    curr, info.height, shard_uid
+                )));
+            }
+            if info.height <= flat_head.height {
+                return Err(Error::Other(format!(
+                    "catchup path from {} to {} passed flat head height {} without matching hash",
+                    target_hash, flat_head.hash, flat_head.height
+                )));
+            }
+            last_height = Some(info.height);
+            reversed_path.push(info);
+            curr = info.prev_hash;
+        }
+        reversed_path.reverse();
+        Ok(reversed_path.into())
+    }
+
     /// checks whether there's a snapshot in progress. Returns true if we've already applied all deltas up
     /// to the desired snapshot height, and should no longer continue to give the state snapshot
     /// code a chance to finish first.
@@ -761,7 +894,7 @@ impl FlatStorageResharder {
     fn shard_catchup_finalize_storage(
         &self,
         shard_uid: ShardUId,
-        flat_head: &Tip,
+        flat_head: &BlockInfo,
         metrics: &FlatStorageReshardingShardCatchUpMetrics,
     ) -> Result<(), Error> {
         // GC deltas from forks which could have appeared on chain during catchup.
@@ -777,13 +910,8 @@ impl FlatStorageResharder {
             }
         }
         // Set the flat storage status to `Ready`.
-        let flat_storage_status = FlatStorageStatus::Ready(FlatStorageReadyStatus {
-            flat_head: BlockInfo {
-                hash: flat_head.last_block_hash,
-                prev_hash: flat_head.prev_block_hash,
-                height: flat_head.height,
-            },
-        });
+        let flat_storage_status =
+            FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: *flat_head });
         store_update.set_flat_storage_status(shard_uid, flat_storage_status.clone());
         store_update.commit();
         metrics.set_status(&flat_storage_status);
@@ -967,6 +1095,7 @@ struct ShardCatchupState {
     shard_uid: ShardUId,
     phase: ShardCatchupPhase,
     flat_head: Option<BlockInfo>,
+    fallback_path: VecDeque<BlockInfo>,
     num_batches_done: usize,
 }
 
@@ -976,6 +1105,7 @@ impl ShardCatchupState {
             shard_uid,
             phase: ShardCatchupPhase::ApplyingDeltas,
             flat_head: None,
+            fallback_path: VecDeque::new(),
             num_batches_done: 0,
         }
     }
@@ -1208,8 +1338,7 @@ mod tests {
         assert_matches!(task_result, FlatStorageReshardingTaskResult::Cancelled);
 
         // Check that the resharding task was effectively cancelled.
-        // Note that resharding as a whole is not cancelled: it should resume if the node restarts.
-        // The node operator must then manually resume resharding before restarting the node.
+        // Resharding as a whole is not cancelled: the node will resume automatically on restart.
         let flat_store = flat_storage_resharder.runtime.store().flat_store();
         assert_matches!(
             flat_store.get_flat_storage_status(parent_shard),
@@ -1543,5 +1672,103 @@ mod tests {
             // Validate the key-value pairs in the child shards.
             validate_fn(split_params.left_child_shard, split_params.right_child_shard);
         }
+    }
+
+    #[test]
+    fn test_catchup_resumes_past_gc_without_next_block_hashes() {
+        use near_primitives::types::EpochId;
+        use near_store::DBCol;
+        use near_store::adapter::StoreUpdateAdapter;
+        use near_store::db::FINAL_HEAD_KEY;
+        use near_store::flat::{FlatStateChanges, FlatStateDelta, FlatStateDeltaMetadata};
+
+        init_test_logger();
+        let (flat_storage_resharder, split_params) = setup_test();
+        let parent_shard = ShardUId { version: 3, shard_id: 1 };
+        let left_child = split_params.left_child_shard;
+        let right_child = split_params.right_child_shard;
+
+        let b0 = split_params.flat_head;
+        let b1 = BlockInfo {
+            hash: CryptoHash::hash_bytes(b"b1"),
+            height: b0.height + 1,
+            prev_hash: b0.hash,
+        };
+        let b2 = BlockInfo {
+            hash: CryptoHash::hash_bytes(b"b2"),
+            height: b0.height + 2,
+            prev_hash: b1.hash,
+        };
+        let b3 = BlockInfo {
+            hash: CryptoHash::hash_bytes(b"b3"),
+            height: b0.height + 3,
+            prev_hash: b2.hash,
+        };
+        let b_fork = BlockInfo {
+            hash: CryptoHash::hash_bytes(b"fork"),
+            height: b0.height + 2,
+            prev_hash: CryptoHash::hash_bytes(b"missing_ancestor"),
+        };
+
+        let store = flat_storage_resharder.runtime.store();
+        let mut store_update = store.store_update();
+        store_update.set_ser(
+            DBCol::BlockMisc,
+            FINAL_HEAD_KEY,
+            &near_primitives::block::Tip {
+                height: b3.height,
+                last_block_hash: b3.hash,
+                prev_block_hash: b2.hash,
+                epoch_id: EpochId::default(),
+                next_epoch_id: EpochId::default(),
+            },
+        );
+        {
+            let mut flat_su = store_update.flat_store_update();
+            flat_su.set_flat_storage_status(
+                parent_shard,
+                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::SplittingParent(
+                    split_params,
+                )),
+            );
+            flat_su.set_flat_storage_status(
+                left_child,
+                FlatStorageStatus::Resharding(FlatStorageReshardingStatus::CatchingUp(b0)),
+            );
+            flat_su.set_flat_storage_status(
+                right_child,
+                FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: b2 }),
+            );
+            for (block, key, val) in [
+                (b1, b"k1".as_slice(), b"v1".as_slice()),
+                (b2, b"k2".as_slice(), b"v2".as_slice()),
+                (b3, b"k3".as_slice(), b"v3".as_slice()),
+                (b_fork, b"k_fork".as_slice(), b"v_fork".as_slice()),
+            ] {
+                flat_su.set_delta(
+                    left_child,
+                    &FlatStateDelta {
+                        metadata: FlatStateDeltaMetadata { block, prev_block_with_changes: None },
+                        changes: FlatStateChanges::from([(
+                            key.to_vec(),
+                            Some(FlatStateValue::inlined(val)),
+                        )]),
+                    },
+                );
+            }
+        }
+        store_update.commit();
+
+        flat_storage_resharder.resume(parent_shard);
+
+        let flat_store = store.flat_store();
+        assert_eq!(
+            flat_store.get_flat_storage_status(left_child),
+            FlatStorageStatus::Ready(FlatStorageReadyStatus { flat_head: b2 })
+        );
+        assert_eq!(flat_store.get(left_child, b"k1"), Some(FlatStateValue::inlined(b"v1")));
+        assert_eq!(flat_store.get(left_child, b"k2"), Some(FlatStateValue::inlined(b"v2")));
+        assert_eq!(flat_store.get(left_child, b"k3"), None);
+        assert_eq!(flat_store.get(left_child, b"k_fork"), None);
     }
 }

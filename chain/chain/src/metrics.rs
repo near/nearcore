@@ -426,6 +426,10 @@ pub(crate) fn set_resharding_status(parent_shard_uid: &ShardUId, status: Reshard
     RESHARDING_STATUS.with_label_values(&[&parent_shard_uid.to_string()]).set(status as i64);
 }
 
+pub(crate) fn clear_resharding_status(parent_shard_uid: &ShardUId) {
+    let _ = RESHARDING_STATUS.remove_label_values(&[&parent_shard_uid.to_string()]);
+}
+
 pub(crate) static RESHARDING_START_TIMESTAMP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     try_create_int_gauge_vec(
         "near_resharding_start_timestamp_seconds",
@@ -564,3 +568,24 @@ pub static ANCHORED_CHUNK_PRODUCER_LOOKUP_TOTAL: LazyLock<IntCounterVec> = LazyL
     )
     .unwrap()
 });
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RESHARDING_STATUS, ReshardingStatus, clear_resharding_status, set_resharding_status,
+    };
+    use near_store::ShardUId;
+
+    #[test]
+    fn clear_resharding_status_removes_scheduled_series() {
+        let shard_uid = ShardUId { version: 3, shard_id: 9999 };
+        set_resharding_status(&shard_uid, ReshardingStatus::Scheduled);
+        assert_eq!(
+            RESHARDING_STATUS.with_label_values(&[&shard_uid.to_string()]).get(),
+            ReshardingStatus::Scheduled as i64
+        );
+
+        clear_resharding_status(&shard_uid);
+        assert_eq!(RESHARDING_STATUS.with_label_values(&[&shard_uid.to_string()]).get(), 0);
+    }
+}

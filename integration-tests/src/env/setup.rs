@@ -190,12 +190,7 @@ fn setup(
         distribute_chunk_state_witness: partial_witness_adapter.clone().into_sender(),
     };
 
-    let resharding_sender = actor_system.spawn_tokio_actor(ReshardingActor::new(
-        epoch_manager.clone(),
-        runtime.clone(),
-        ReshardingHandle::new(),
-        config.resharding_config.clone(),
-    ));
+    let resharding_adapter = LateBoundSender::new();
 
     let (block_notification_watch_sender, _block_notification_watch_receiver) =
         tokio::sync::watch::channel(None);
@@ -229,7 +224,7 @@ fn setup(
         partial_witness_sender_for_client,
         enable_doomslug,
         Some(TEST_SEED),
-        resharding_sender.into_multi_sender(),
+        resharding_adapter.as_multi_sender(),
         block_notification_watch_sender,
         SpiceClientConfig {
             chunk_executor_sender: noop().into_multi_sender(),
@@ -238,6 +233,16 @@ fn setup(
             spice_core_writer_sender: noop().into_sender(),
         },
     );
+
+    // Spawn after start_client so Chain::init_flat_storage() completes before
+    // ReshardingActor::start_actor runs.
+    let resharding_sender = actor_system.spawn_tokio_actor(ReshardingActor::new(
+        epoch_manager.clone(),
+        runtime.clone(),
+        ReshardingHandle::new(),
+        config.resharding_config.clone(),
+    ));
+    resharding_adapter.bind(resharding_sender);
 
     let rpc_handler_config = RpcHandlerConfig {
         handler_threads: config.transaction_request_handler_threads,
