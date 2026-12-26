@@ -465,9 +465,15 @@ async fn account_balance(
     } else {
         None
     };
-    if let Some(currencies) = currencies {
+    // An empty list means that the field is not populated. Otherwise return only the requested
+    // currencies.
+    if let Some(currencies) = currencies.filter(|currencies| !currencies.is_empty()) {
         let mut balances: Vec<models::Amount> = Vec::default();
         for currency in currencies {
+            if currency.is_near() {
+                balances.push(models::Amount::from_balance(balance));
+                continue;
+            }
             let ft_balance = crate::adapters::nep141::get_fungible_token_balance_for_account(
                 &state.view_client_addr,
                 &block.header,
@@ -495,7 +501,6 @@ async fn account_balance(
             .await?;
             balances.push(models::Amount::from_fungible_token(ft_balance, currency))
         }
-        balances.push(models::Amount::from_balance(balance));
         Ok(Json(models::AccountBalanceResponse {
             block_identifier: models::BlockIdentifier::new(block_height, &block_hash),
             balances,

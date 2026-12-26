@@ -1,6 +1,11 @@
 use crate::adapters::transactions::{ExecutionToReceipts, convert_block_changes_to_transactions};
+use crate::{BLOCKCHAIN, GenesisWithIdentifier, RosettaAppState, account_balance, models};
+use axum::extract::{Json, State};
 use near_async::multithread::MultithreadRuntimeHandle;
-use near_client::ViewClientActor;
+use near_async::tokio::TokioRuntimeHandle;
+use near_chain_configs::Genesis;
+use near_client::client_actor::ClientActor;
+use near_client::{RpcHandlerActor, ViewClientActor};
 use near_crypto::SecretKey;
 use near_parameters::RuntimeConfigView;
 use near_primitives::hash::CryptoHash;
@@ -9,7 +14,9 @@ use near_primitives::types::{Balance, BlockReference};
 use near_primitives::views::{
     AccountView, ActionView, SignedTransactionView, StateChangeCauseView,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub async fn test_convert_block_changes_to_transactions(
     view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
@@ -935,4 +942,86 @@ pub async fn test_block_transactions_are_sorted_by_identifier(
     expected_identifiers.extend(receipt_identifiers);
     expected_identifiers.push(format!("tx:{transaction_hash}"));
     assert_eq!(identifiers, expected_identifiers);
+}
+
+/// Tests that `/account/balance` returns exactly the requested currencies, and the NEAR balance if
+/// no currencies are requested.
+///
+/// Expects a contract on account `test` whose `ft_balance_of` always returns `token_balance`.
+pub async fn test_account_balance_currencies(
+    client_addr: &TokioRuntimeHandle<ClientActor>,
+    view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
+    tx_handler_addr: &MultithreadRuntimeHandle<RpcHandlerActor>,
+    chain_id: &str,
+    token_balance: &str,
+) {
+    let token_metadata = json!({"contract_address": "test"});
+    let near = json!({"symbol": "NEAR", "decimals": 24});
+    let token = json!({"symbol": "TOKEN", "decimals": 6, "metadata": token_metadata});
+    let configured_token = json!({"symbol": "CONFIGURED", "decimals": 6});
+    let near_named_token = json!({"symbol": "NEAR", "decimals": 24, "metadata": token_metadata});
+
+    let state = RosettaAppState {
+        genesis: Arc::new(GenesisWithIdentifier {
+            genesis: Genesis::default(),
+            block_id: models::BlockIdentifier::new(0, &CryptoHash::default()),
+        }),
+        client_addr: client_addr.clone(),
+        view_client_addr: view_client_addr.clone(),
+        tx_handler_addr: tx_handler_addr.clone(),
+        currencies: Some(
+            serde_json::from_value(json!([
+                {"symbol": "CONFIGURED", "decimals": 6, "metadata": token_metadata},
+                near_named_token,
+            ]))
+            .unwrap(),
+        ),
+    };
+    let query = async |account_identifier: Value, currencies: Option<Value>| {
+        let mut request = json!({
+            "network_identifier": {"blockchain": BLOCKCHAIN, "network": chain_id},
+            "account_identifier": account_identifier,
+        });
+        if let Some(currencies) = currencies {
+            request["currencies"] = currencies;
+        }
+        let request = serde_json::from_value(request).unwrap();
+        let Json(response) = account_balance(State(state.clone()), Json(request)).await?;
+        Ok::<_, models::Error>(serde_json::to_value(response.balances).unwrap())
+    };
+    let amount = |value: &str, currency: &Value| json!({"value": value, "currency": currency});
+
+    let account = json!({"address": "test2"});
+    let near_only = query(account.clone(), None).await.unwrap();
+    let near_balance = near_only[0]["value"].as_str().unwrap();
+    assert_ne!(near_balance, "0");
+    assert_eq!(near_only, json!([amount(near_balance, &near)]));
+
+    for (currencies, expected) in [
+        // An empty list means that the field is not populated.
+        (json!([]), json!([amount(near_balance, &near)])),
+        (json!([near]), json!([amount(near_balance, &near)])),
+        (json!([token]), json!([amount(token_balance, &token)])),
+        (json!([configured_token]), json!([amount(token_balance, &configured_token)])),
+        (json!([near, token]), json!([amount(near_balance, &near), amount(token_balance, &token)])),
+        (json!([token, near]), json!([amount(token_balance, &token), amount(near_balance, &near)])),
+        // A token called NEAR is told apart from the native currency by its contract address.
+        (json!([near_named_token]), json!([amount(token_balance, &near_named_token)])),
+    ] {
+        let balances = query(account.clone(), Some(currencies.clone())).await;
+        assert_eq!(balances, Ok(expected), "requested currencies: {currencies}");
+    }
+
+    // The NEAR balance is the one of the requested sub-account.
+    let locked = json!({"address": "test2", "sub_account": {"address": "LOCKED"}});
+    let balances = query(locked, Some(json!([near]))).await;
+    assert_eq!(balances, Ok(json!([amount("0", &near)])));
+
+    let missing = json!({"address": "nonexistent.near"});
+    let balances = query(missing, Some(json!([near]))).await;
+    assert_eq!(balances, Ok(json!([amount("0", &near)])));
+
+    let unknown = json!([near, {"symbol": "UNKNOWN", "decimals": 6}]);
+    let error = query(account, Some(unknown)).await.unwrap_err();
+    assert!(error.message.contains("Unknown currency `UNKNOWN`"), "{error}");
 }

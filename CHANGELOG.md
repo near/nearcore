@@ -6,6 +6,7 @@
 
 ### Non-protocol Changes
 
+* The Rosetta RPC `/account/balance` endpoint now returns balances only for the requested `currencies`, as the Mesh (Rosetta) specification requires. Before, requesting `NEAR` failed with an "Unknown currency" error, and the NEAR balance was added to every response. Clients that request only tokens and also need the NEAR balance must add `{"symbol": "NEAR", "decimals": 24}` to `currencies`. Requests without `currencies`, or with an empty list, still return the NEAR balance.
 * The Rosetta RPC `/block` endpoint now returns transactions sorted by transaction identifier. Before, their order was random and changed between requests for the same block.
 * The JSON-RPC, its Prometheus server and the Rosetta RPC allow every origin listed in `cors_allowed_origins` again. Since the move to axum, only the last listed origin was allowed. A `*` anywhere in the list now allows any origin.
 * A node that is syncing no longer exports the per-validator production metrics (`near_validators_blocks_*`, `near_validators_chunks_*` and `near_validators_chunk_endorsements_*`, apart from the `*_expected_in_epoch` ones) and `near_chunk_endorsements_{produced,expected}_by_shard`. Before, it kept exporting the values from the last time it was in sync, which could belong to an earlier epoch. The metrics return once the node is in sync.
