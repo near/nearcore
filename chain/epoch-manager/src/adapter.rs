@@ -1,6 +1,4 @@
-#[cfg(feature = "test_features")]
-use crate::{Anchor, AnchorEpoch};
-use crate::{EpochManagerHandle, EpochManagerUpdate};
+use crate::{Anchor, AnchorEpoch, EpochManagerHandle, EpochManagerUpdate};
 use near_chain_primitives::Error;
 use near_crypto::{PublicKey, Signature};
 use near_primitives::block::{Block, Tip};
@@ -29,7 +27,8 @@ use near_store::adapter::epoch_store::EpochStoreUpdateAdapter;
 use near_store::{DBCol, ShardUId};
 use std::cmp::Ordering;
 #[cfg(feature = "test_features")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Height distance from a chunk's grandparent anchor to the chunk, absent
@@ -584,9 +583,9 @@ pub trait EpochManagerAdapter: Send + Sync {
     /// aggregator (`EpochManager::anchored_chunk_producers_for_aggregator`)
     /// mirrors it and must stay in lockstep so stats track the producers
     /// consensus actually resolved.
-    // TODO(early-kickout): once dynamic sampling ships and the DB may
-    // diverge from computation (blacklisted producers excluded), consider adding
-    // a lenient variant with computation fallback for non-critical paths.
+    ///
+    /// For non-consensus routing paths that look ahead of consensus, see
+    /// [`Self::predict_chunk_producer_info`].
     fn get_chunk_producer_info_anchored(
         &self,
         anchor: Option<&CryptoHash>,
@@ -625,6 +624,28 @@ pub trait EpochManagerAdapter: Send + Sync {
             shard_id,
         )
     }
+
+    /// Best-effort prediction of the chunk producer for `key`, accounting for
+    /// the early-kickout blacklist at `tip_hash`.
+    ///
+    /// Intended for non-consensus routing paths (`forward_tx`,
+    /// `active_validator`) that look ahead of consensus:
+    /// - When `EarlyKickout` is disabled for `key.epoch_id`, `tip_hash` is
+    ///   default/missing, or `tip_hash` is not in `key.epoch_id` (e.g. epoch
+    ///   boundaries or `next_epoch_id` lookups), falls back to plain
+    ///   [`Self::get_chunk_producer_info`].
+    /// - When `key.height_created == tip.height() + 1` and `tip_hash`'s next
+    ///   block is in `key.epoch_id`, returns the exact committed row via
+    ///   [`Self::get_chunk_producer_info_from_prev_block`] when present.
+    /// - Otherwise (heights further ahead, or absent committed row), samples
+    ///   with `sample_chunk_producer_excluding` using the cached blacklist at
+    ///   `tip_hash`, falling back to plain sampling if the blacklist cannot be
+    ///   computed.
+    fn predict_chunk_producer_info(
+        &self,
+        tip_hash: &CryptoHash,
+        key: &ChunkProductionKey,
+    ) -> Result<ValidatorStake, EpochError>;
 
     /// Returns the per-shard set of chunk producers whose cumulative epoch stats are past the
     /// early-kickout thresholds, computed from the aggregator's stats up to the anchor's
@@ -1228,6 +1249,77 @@ impl EpochManagerAdapter for EpochManagerHandle {
         // from the chunk's own epoch.
         let cpk = ChunkProductionKey { epoch_id: *chunk_epoch_id, height_created, shard_id };
         self.get_chunk_producer_info(&cpk)
+    }
+
+    fn predict_chunk_producer_info(
+        &self,
+        tip_hash: &CryptoHash,
+        key: &ChunkProductionKey,
+    ) -> Result<ValidatorStake, EpochError> {
+        let protocol_version = self.get_epoch_protocol_version(&key.epoch_id)?;
+        if !ProtocolFeature::EarlyKickout.enabled(protocol_version) {
+            return self.get_chunk_producer_info(key);
+        }
+        if tip_hash == &CryptoHash::default() {
+            return self.get_chunk_producer_info(key);
+        }
+        let Ok(tip_info) = self.get_block_info(tip_hash) else {
+            return self.get_chunk_producer_info(key);
+        };
+        if tip_info.epoch_id() != &key.epoch_id {
+            return self.get_chunk_producer_info(key);
+        }
+        if key.height_created == tip_info.height() + 1
+            && self.get_epoch_id_from_prev_block(tip_hash).ok().as_ref() == Some(&key.epoch_id)
+        {
+            if let Ok(validator) =
+                self.get_chunk_producer_info_from_prev_block(tip_hash, key.shard_id)
+            {
+                return Ok(validator);
+            }
+        }
+        let epoch_manager = self.read();
+        let epoch_info = epoch_manager.get_epoch_info(&key.epoch_id)?;
+        let shard_layout = epoch_manager.get_shard_layout(&key.epoch_id)?;
+        let computed = epoch_manager.get_epoch_start_height_from_info(&tip_info).and_then(
+            |epoch_start_height| {
+                let anchor = Anchor {
+                    hash: *tip_hash,
+                    height: tip_info.height(),
+                    final_hash: *tip_info.last_final_block_hash(),
+                    final_height: tip_info.last_finalized_height(),
+                    epoch_start_height,
+                };
+                let epoch = AnchorEpoch {
+                    epoch_id: &key.epoch_id,
+                    epoch_info: epoch_info.as_ref(),
+                    shard_layout: &shard_layout,
+                };
+                epoch_manager.chunk_producer_blacklist_at_anchor(&anchor, &epoch)
+            },
+        );
+        let validator_id = match computed {
+            Ok(computed) => {
+                let empty = HashSet::new();
+                let shard_blacklist = computed.blacklist.get(&key.shard_id).unwrap_or(&empty);
+                epoch_info.sample_chunk_producer_excluding(
+                    &shard_layout,
+                    key.shard_id,
+                    key.height_created,
+                    shard_blacklist,
+                )
+            }
+            Err(_) => {
+                epoch_info.sample_chunk_producer(&shard_layout, key.shard_id, key.height_created)
+            }
+        };
+        let Some(validator_id) = validator_id else {
+            return Err(EpochError::ChunkProducerSelectionError(format!(
+                "Invalid shard {} for height {}",
+                key.shard_id, key.height_created,
+            )));
+        };
+        Ok(epoch_info.get_validator(validator_id))
     }
 
     #[cfg(feature = "test_features")]

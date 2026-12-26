@@ -382,11 +382,14 @@ impl RpcHandlerActor {
             let target_height = head.height + horizon - 1;
             let validator = self
                 .epoch_manager
-                .get_chunk_producer_info(&ChunkProductionKey {
-                    epoch_id: *epoch_id,
-                    height_created: target_height,
-                    shard_id,
-                })?
+                .predict_chunk_producer_info(
+                    &head.last_block_hash,
+                    &ChunkProductionKey {
+                        epoch_id: *epoch_id,
+                        height_created: target_height,
+                        shard_id,
+                    },
+                )?
                 .take_account_id();
             validators.insert(validator);
             if let Some(next_epoch_id) = &maybe_next_epoch_id {
@@ -397,11 +400,14 @@ impl RpcHandlerActor {
                 )?;
                 let validator = self
                     .epoch_manager
-                    .get_chunk_producer_info(&ChunkProductionKey {
-                        epoch_id: *next_epoch_id,
-                        height_created: target_height,
-                        shard_id: next_shard_id,
-                    })?
+                    .predict_chunk_producer_info(
+                        &head.last_block_hash,
+                        &ChunkProductionKey {
+                            epoch_id: *next_epoch_id,
+                            height_created: target_height,
+                            shard_id: next_shard_id,
+                        },
+                    )?
                     .take_account_id();
                 validators.insert(validator);
             }
@@ -442,11 +448,14 @@ impl RpcHandlerActor {
         for i in 1..=self.config.tx_routing_height_horizon {
             let chunk_producer = self
                 .epoch_manager
-                .get_chunk_producer_info(&ChunkProductionKey {
-                    epoch_id,
-                    height_created: head.height + i,
-                    shard_id,
-                })?
+                .predict_chunk_producer_info(
+                    &head.last_block_hash,
+                    &ChunkProductionKey {
+                        epoch_id,
+                        height_created: head.height + i,
+                        shard_id,
+                    },
+                )?
                 .take_account_id();
             if &chunk_producer == account_id {
                 return Ok(true);
