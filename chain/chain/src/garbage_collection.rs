@@ -915,7 +915,7 @@ impl<'a> ChainStoreUpdate<'a> {
             // However, if node crashes while State Syncing, it may never clear
             // downloaded State parts.
             // We need to make sure all State Parts are removed.
-            if let Ok(shard_state_header) =
+            if let Some(shard_state_header) =
                 self.chain_store().get_state_header(shard_id, block_hash)
             {
                 let state_num_parts = shard_state_header.num_state_parts();
@@ -1173,7 +1173,7 @@ impl<'a> ChainStoreUpdate<'a> {
             self.gc_col(DBCol::ChunkExtra, &block_shard_id);
 
             // delete state parts and state headers
-            if let Ok(shard_state_header) =
+            if let Some(shard_state_header) =
                 self.chain_store().get_state_header(shard_id, block_hash)
             {
                 let state_num_parts = shard_state_header.num_state_parts();

@@ -81,11 +81,11 @@ pub(crate) fn is_pushed_to(
 /// The lowest height whose receipt proofs pushed to this node may still be needed: the final
 /// execution head's, whose proofs the next block applies. The genesis height before the first head
 /// is recorded.
-pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<BlockHeight, Error> {
-    match chain_store.spice_final_execution_head() {
-        Ok(head) => Ok(head.height),
-        Err(Error::DBNotFoundErr(_)) => Ok(chain_store.get_genesis_height()),
-        Err(err) => Err(err),
+pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> BlockHeight {
+    if let Some(head) = chain_store.spice_final_execution_head_if_exists() {
+        head.height
+    } else {
+        chain_store.get_genesis_height()
     }
 }
 

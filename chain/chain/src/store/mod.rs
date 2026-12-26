@@ -151,10 +151,7 @@ pub trait ChainStoreAccess {
         self.get_block_header(&hash)
     }
     fn get_next_block_hash(&self, hash: &CryptoHash) -> Result<CryptoHash, Error>;
-    fn get_epoch_light_client_block(
-        &self,
-        hash: &CryptoHash,
-    ) -> Result<Arc<LightClientBlockView>, Error>;
+    fn get_epoch_light_client_block(&self, hash: &CryptoHash) -> Option<Arc<LightClientBlockView>>;
     /// Returns a number of references for Block with `block_hash`
     fn get_block_refcount(&self, block_hash: &CryptoHash) -> u64;
     /// Returns resulting receipt for given block.
@@ -174,7 +171,7 @@ pub trait ChainStoreAccess {
         &self,
         hash: &CryptoHash,
         shard_id: ShardId,
-    ) -> Result<Arc<Vec<ReceiptProof>>, Error>;
+    ) -> Option<Arc<Vec<ReceiptProof>>>;
 
     fn get_blocks_to_catchup(&self, prev_hash: &CryptoHash) -> Vec<CryptoHash>;
 
@@ -915,10 +912,7 @@ impl ChainStoreAccess for ChainStore {
         ChainStoreAdapter::get_next_block_hash(self, hash)
     }
 
-    fn get_epoch_light_client_block(
-        &self,
-        hash: &CryptoHash,
-    ) -> Result<Arc<LightClientBlockView>, Error> {
+    fn get_epoch_light_client_block(&self, hash: &CryptoHash) -> Option<Arc<LightClientBlockView>> {
         ChainStoreAdapter::get_epoch_light_client_block(self, hash)
     }
 
@@ -948,7 +942,7 @@ impl ChainStoreAccess for ChainStore {
         &self,
         block_hash: &CryptoHash,
         shard_id: ShardId,
-    ) -> Result<Arc<Vec<ReceiptProof>>, Error> {
+    ) -> Option<Arc<Vec<ReceiptProof>>> {
         ChainStoreAdapter::get_incoming_receipts(self, block_hash, shard_id)
     }
 
@@ -1269,14 +1263,11 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         }
     }
 
-    fn get_epoch_light_client_block(
-        &self,
-        hash: &CryptoHash,
-    ) -> Result<Arc<LightClientBlockView>, Error> {
+    fn get_epoch_light_client_block(&self, hash: &CryptoHash) -> Option<Arc<LightClientBlockView>> {
         if let Some(light_client_block) =
             self.chain_store_cache_update.epoch_light_client_blocks.get(hash)
         {
-            Ok(Arc::clone(light_client_block))
+            Some(Arc::clone(light_client_block))
         } else {
             self.chain_store.get_epoch_light_client_block(hash)
         }
@@ -1310,11 +1301,11 @@ impl<'a> ChainStoreAccess for ChainStoreUpdate<'a> {
         &self,
         hash: &CryptoHash,
         shard_id: ShardId,
-    ) -> Result<Arc<Vec<ReceiptProof>>, Error> {
+    ) -> Option<Arc<Vec<ReceiptProof>>> {
         if let Some(receipt_proofs) =
             self.chain_store_cache_update.incoming_receipts.get(&(*hash, shard_id))
         {
-            Ok(Arc::clone(receipt_proofs))
+            Some(Arc::clone(receipt_proofs))
         } else {
             self.chain_store.get_incoming_receipts(hash, shard_id)
         }

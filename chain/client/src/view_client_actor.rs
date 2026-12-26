@@ -1146,16 +1146,7 @@ impl
 
             if ret.inner_lite.height <= last_height { Ok(None) } else { Ok(Some(Arc::new(ret))) }
         } else {
-            match self.chain.chain_store().get_epoch_light_client_block(&last_next_epoch_id.0) {
-                Ok(light_block) => Ok(Some(light_block)),
-                Err(e) => {
-                    if let near_chain::Error::DBNotFoundErr(_) = e {
-                        Ok(None)
-                    } else {
-                        Err(e.into())
-                    }
-                }
-            }
+            Ok(self.chain.chain_store().get_epoch_light_client_block(&last_next_epoch_id.0))
         }
     }
 }

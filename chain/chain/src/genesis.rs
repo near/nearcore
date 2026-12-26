@@ -188,7 +188,7 @@ impl Chain {
         if ProtocolFeature::Spice.enabled(genesis_protocol_version) {
             let mut spice_update = store_update.store().store_update();
             let mut adapter = spice_update.chain_store_update();
-            adapter.set_spice_execution_head(&block_head)?;
+            adapter.set_spice_execution_head(&block_head);
             adapter.set_spice_final_execution_head(&block_head);
             store_update.merge(spice_update);
         }

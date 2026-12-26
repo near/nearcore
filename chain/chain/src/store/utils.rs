@@ -255,30 +255,25 @@ pub fn get_incoming_receipts_for_shard(
             current_shard_layout = prev_shard_layout;
         }
 
-        let maybe_receipts_proofs =
-            chain_store.get_incoming_receipts(&current_block_hash, current_shard_id);
-        let receipts_proofs = match maybe_receipts_proofs {
-            Ok(receipts_proofs) => {
-                tracing::trace!(
-                    target: "chain",
-                    "found receipts from block with missing chunks",
-                );
-                receipts_proofs
-            }
-            Err(err) => {
-                tracing::trace!(
-                    target: "chain",
-                    ?err,
-                    "could not find receipts from block with missing chunks"
-                );
+        let receipts_proofs = if let Some(receipts_proofs) =
+            chain_store.get_incoming_receipts(&current_block_hash, current_shard_id)
+        {
+            tracing::trace!(
+                target: "chain",
+                "found receipts from block with missing chunks",
+            );
+            receipts_proofs
+        } else {
+            tracing::trace!(
+                target: "chain",
+                "could not find receipts from block with missing chunks"
+            );
 
-                // This can happen when all chunks are missing in a block
-                // and then we can safely assume that there aren't any
-                // incoming receipts. It would be nicer to explicitly check
-                // that condition rather than relying on errors when reading
-                // from the db.
-                Arc::new(vec![])
-            }
+            // This can happen when all chunks are missing in a block
+            // and then we can safely assume that there aren't any
+            // incoming receipts. It would be nicer to explicitly check
+            // that condition rather than relying on the missing row.
+            Arc::new(vec![])
         };
 
         let filtered_receipt_proofs = match receipts_filter {

@@ -545,7 +545,11 @@ impl ChunkExecutorActor {
     /// `coordinator_post_apply`.
     fn advance_execution_head(&mut self) -> Result<(), Error> {
         loop {
-            let head = self.chain_store.spice_execution_head()?.last_block_hash;
+            let head = self
+                .chain_store
+                .spice_execution_head()
+                .ok_or_else(|| Error::DBNotFoundErr("SPICE EXECUTION HEAD".to_string()))?
+                .last_block_hash;
             let next = match self.chain_store.get_next_block_hash(&head) {
                 Ok(hash) => hash,
                 Err(Error::DBNotFoundErr(_)) => return Ok(()),
@@ -694,8 +698,10 @@ impl ChunkExecutorActor {
         let prev_hash = *self.chain_store.get_block_header(block_hash)?.prev_hash();
         // Gate on shards tracked THIS epoch only: a shard tracked solely for the
         // next epoch has no current-epoch chunk extra and would stall the head.
-        self.chain_store
-            .are_chunks_applied(block_hash, self.shard_tracker.tracked_shard_uids(&prev_hash)?)
+        self.shard_tracker
+            .tracked_shard_uids(&prev_hash)
+            .map(|shard_uids| self.chain_store.are_chunks_applied(block_hash, shard_uids))
+            .map_err(Error::from)
     }
 
     fn process_all_ready_blocks(&mut self) -> Result<(), Error> {

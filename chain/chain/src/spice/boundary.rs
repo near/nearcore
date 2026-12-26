@@ -61,7 +61,7 @@ pub fn seed_execution_heads_at_activation(
         return Ok(());
     }
     let mut adapter = store_update.chain_store_update();
-    adapter.set_spice_execution_head(&Tip::from_header(prev_header))?;
+    adapter.set_spice_execution_head(&Tip::from_header(prev_header));
     adapter.update_spice_final_execution_head(block)?;
     Ok(())
 }
@@ -220,7 +220,7 @@ mod tests {
         .protocol_version(ProtocolFeature::Spice.protocol_version())
         .build();
         let chain_store = chain.chain_store.store().chain_store();
-        assert!(chain_store.spice_execution_head().is_err());
+        assert!(chain_store.spice_execution_head().is_none());
 
         let mut store_update = chain.chain_store.store().store_update();
         seed_activation_boundary(
