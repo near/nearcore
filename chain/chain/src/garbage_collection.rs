@@ -348,6 +348,14 @@ impl ChainStore {
             shard_layout.shard_ids().chain(next_epoch_shard_layout.shard_ids()).collect()
         };
 
+        // Under spice only a split saves state transition data, for its children's first chunks,
+        // which the executor reads when it applies them, behind the final block.
+        let final_execution_height = if final_block.header().is_spice() {
+            Some(self.spice_final_execution_head()?.height)
+        } else {
+            None
+        };
+
         let mut total_entries = 0;
         let mut entries_cleared = 0;
         let mut store_update = self.store().store_update();
@@ -358,6 +366,15 @@ impl ChainStore {
                     "Invalid StateTransitionData key: {err:?}"
                 )))
             })?;
+
+            if let Some(final_execution_height) = final_execution_height {
+                let block_height = self.get_block_height(&block_hash);
+                if block_height.map_or(true, |height| height < final_execution_height) {
+                    store_update.delete(DBCol::StateTransitionData, &key);
+                    entries_cleared += 1;
+                }
+                continue;
+            }
 
             let Some(final_block_height) = final_block_chunk_created_heights.get(&shard_id) else {
                 if !relevant_shards.contains(&shard_id) {

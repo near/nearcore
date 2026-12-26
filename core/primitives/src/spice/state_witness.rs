@@ -27,14 +27,14 @@ pub enum SpiceChunkStateWitness {
 /// - added chunk_id, execution_result_hash,
 /// - changed source_receipt_proofs key from chunk hash to shard id and adjusted comment for spice,
 /// - removed implicit_transitions: under spice a missing chunk is an empty new chunk and
-///   needs no implicit transition.
-// TODO(spice-resharding): resharding will likely need to modify this type.
+///   needs no implicit transition, and validators replay a split from `pre_state`.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, ProtocolSchema)]
 pub struct SpiceChunkStateWitnessV1 {
     /// Witness contains information to derive execution results of chunk corresponding to
     /// chunk_id.
     pub chunk_id: SpiceChunkId,
-    /// Recorded partial state before the chunk's main state transition.
+    /// Recorded partial state before the chunk's main state transition. For a split's first
+    /// chunk it also holds the parent's nodes the split reads.
     pub pre_state: PartialState,
     /// For the main state transition, we apply transactions and receipts.
     /// Exactly which of them must be applied is a deterministic property
