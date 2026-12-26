@@ -90,6 +90,7 @@ pub(crate) struct TestLoopBuilder {
     /// runs `apply_chunks` and other async client computation); other
     /// per-node spawners still use the fixed test-loop default.
     task_delay_fn: Option<Arc<dyn Fn(&AccountId, &str) -> Option<Duration> + Send + Sync>>,
+    spice_apply_result_delay_fn: Option<Arc<dyn Fn(&AccountId) -> Duration + Send + Sync>>,
 }
 
 impl TestLoopBuilder {
@@ -115,6 +116,7 @@ impl TestLoopBuilder {
             bucket_config: BucketConfig::canonical(),
             rpc_pool_fault_handles: HashMap::new(),
             task_delay_fn: None,
+            spice_apply_result_delay_fn: None,
         }
     }
 
@@ -128,6 +130,17 @@ impl TestLoopBuilder {
         delay_fn: impl Fn(&AccountId, &str) -> Option<Duration> + Send + Sync + 'static,
     ) -> Self {
         self.task_delay_fn = Some(Arc::new(delay_fn));
+        self
+    }
+
+    /// Delay, per account, the delivery of the spice chunk executor's apply results. The apply
+    /// itself runs on time, so a test can have a node finish an apply against state that changed
+    /// meanwhile. `task_delay_fn` instead delays the start of the apply.
+    pub(crate) fn spice_apply_result_delay_fn(
+        mut self,
+        delay_fn: impl Fn(&AccountId) -> Duration + Send + Sync + 'static,
+    ) -> Self {
+        self.spice_apply_result_delay_fn = Some(Arc::new(delay_fn));
         self
     }
 
@@ -606,6 +619,7 @@ impl TestLoopBuilder {
             warmup_pending,
             bucket_config: self.bucket_config.clone(),
             task_delay_fn: self.task_delay_fn.clone(),
+            spice_apply_result_delay_fn: self.spice_apply_result_delay_fn.clone(),
             spice_partial_data_faults: Default::default(),
         };
         (self.test_loop, shared_state)

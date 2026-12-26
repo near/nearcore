@@ -1,4 +1,5 @@
 use crate::spice::activation::spice_enabled_for_block;
+use crate::spice::block_application::shards_execution_still_applies;
 use crate::spice::core::get_last_certified_block_header;
 use crate::types::RuntimeAdapter;
 use crate::{Chain, ChainStore, ChainStoreAccess, ChainStoreUpdate, metrics};
@@ -101,6 +102,8 @@ impl ChainStore {
     //           and we won't care about it in the next epoch after the Head.
     //       iii) `gc_state()` handles trie State cleanup, and it uses current tracking config (`shard_tracker` and optional validator ID),
     //            to determine what shards we care about at the Head or in the next epoch after the Head.
+    //       iv) For spice, a shard tracked in any epoch from the final execution head's epoch on does not qualify either:
+    //           the chunk executor may still apply it.
     // 4. Before actual clearing is started, Block Reference Map should be built.
     // 5. `clear_old_blocks_data()` executes every time when block at new height is added.
     //
@@ -1456,6 +1459,8 @@ fn gc_parent_shard_after_resharding(
 /// Noop if block_hash is NOT the last block of the epoch we are cleaning up.
 /// We start by listing all the shard_uids that belong to the epoch we are cleaning up.
 /// We filter out the shard_uids that we are currently tracking.
+/// With spice, we filter out the shard_uids the chunk executor may still apply, those tracked in any
+/// epoch from the final execution head's epoch on.
 /// We filter out any other shard_uids that we may be tracking from the cleanup epoch upto current epoch.
 /// This is done by reverse iterating over the epochs from the chain head to cleanup epoch.
 fn gc_state(
@@ -1484,9 +1489,26 @@ fn gc_state(
             .cares_about_shard_this_or_next_epoch(&latest_block_hash, shard_uid.shard_id())
     });
 
+    // With spice, the chunk executor applies blocks behind the head. Keep the shards it may still
+    // apply, which may have no trie changes yet.
+    let store = chain_store_update.store();
+    let final_execution_head = match store.chain_store().spice_final_execution_head() {
+        Ok(head) => Some(head),
+        Err(Error::DBNotFoundErr(_)) => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(final_execution_head) = final_execution_head {
+        let still_applied = shards_execution_still_applies(
+            &store.chain_store(),
+            epoch_manager,
+            shard_tracker,
+            &final_execution_head,
+        )?;
+        shards_to_cleanup.retain(|shard_uid| !still_applied.contains(shard_uid));
+    }
+
     // reverse iterate over the epochs starting from epoch of latest_block_hash upto gc_epoch
     // The current_block_hash is the hash of the last block in the current iteration epoch.
-    let store = chain_store_update.store();
     let mut current_block_hash = *epoch_manager.get_block_info(&latest_block_hash)?.hash();
     while &current_block_hash != last_block_hash_in_gc_epoch {
         shards_to_cleanup.retain(|shard_uid| {

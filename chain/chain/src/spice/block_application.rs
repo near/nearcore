@@ -3,11 +3,13 @@ use crate::metrics::BLOCK_HEIGHT_SPICE_EXECUTION_HEAD;
 use crate::types::{RuntimeAdapter, Tip};
 use near_chain_primitives::Error;
 use near_epoch_manager::EpochManagerAdapter;
+use near_epoch_manager::shard_tracker::ShardTracker;
 use near_primitives::block::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::shard_layout::ShardUId;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
+use std::collections::HashSet;
 
 /// Block-level postprocessing. Owns the entire commit lifecycle because the work
 /// straddles the commit boundary, unlike `apply_chunk_postprocessing` which
@@ -29,12 +31,21 @@ use near_store::adapter::{StoreAdapter, StoreUpdateAdapter};
 /// head waits only on the shards tracked this epoch, so any other shard, like one caught up for
 /// the next epoch, can lag behind it. Such a shard follows each final block it applies instead,
 /// see `apply_shard_postprocessing`.
+///
+/// When the final execution head enters a new epoch, it also drops the memtries this node no
+/// longer needs, which block processing does at the epoch's first block without spice.
 pub fn apply_block_postprocessing(
     runtime_adapter: &dyn RuntimeAdapter,
     epoch_manager: &dyn EpochManagerAdapter,
+    shard_tracker: &ShardTracker,
     chain_store: &ChainStoreAdapter,
     block: &Block,
 ) -> Result<(), Error> {
+    let prev_final_execution_head = match chain_store.spice_final_execution_head() {
+        Ok(head) => Some(head),
+        Err(Error::DBNotFoundErr(_)) => None,
+        Err(err) => return Err(err),
+    };
     let mut store_update = chain_store.store().store_update();
     let new_final = store_update.chain_store_update().update_spice_final_execution_head(block)?;
     store_update
@@ -54,7 +65,40 @@ pub fn apply_block_postprocessing(
         .collect();
     update_flat_storage_head(runtime_adapter, &shard_uids_applied_up_to_new_final, &new_final);
     gc_memtrie_roots(runtime_adapter, chain_store, &shard_uids_applied_up_to_new_final, &new_final);
+    if prev_final_execution_head.is_none_or(|head| head.epoch_id != new_final.epoch_id) {
+        // Every block of the previous epoch is final and applied by now, so keep only the memtries
+        // of the shards some block from the final execution head on still applies.
+        let shard_uids =
+            shards_execution_still_applies(chain_store, epoch_manager, shard_tracker, &new_final)?;
+        runtime_adapter.get_tries().retain_memtries(&shard_uids.into_iter().collect::<Vec<_>>());
+    }
     Ok(())
+}
+
+/// The shards this node tracks this or next epoch in any epoch from the final execution head's
+/// epoch up to the chain head's epoch: those some canonical block from the final execution head on
+/// applies. The tracked shards change only at epoch boundaries, so this looks up one block per
+/// epoch.
+pub fn shards_execution_still_applies(
+    chain_store: &ChainStoreAdapter,
+    epoch_manager: &dyn EpochManagerAdapter,
+    shard_tracker: &ShardTracker,
+    final_execution_head: &Tip,
+) -> Result<HashSet<ShardUId>, Error> {
+    let mut shard_uids = HashSet::new();
+    let mut block_hash = chain_store.head()?.last_block_hash;
+    loop {
+        let header = chain_store.get_block_header(&block_hash)?;
+        shard_uids.extend(shard_tracker.tracked_shard_uids_this_or_next_epoch(header.prev_hash())?);
+        if header.epoch_id() == &final_execution_head.epoch_id
+            || header.height() <= final_execution_head.height
+        {
+            return Ok(shard_uids);
+        }
+        // The last block of the previous epoch.
+        let epoch_first_block = *epoch_manager.get_block_info(&block_hash)?.epoch_first_block();
+        block_hash = *chain_store.get_block_header(&epoch_first_block)?.prev_hash();
+    }
 }
 
 /// Flat-storage advance and memtrie GC for `shard_uid` alone, which has just applied

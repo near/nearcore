@@ -5,6 +5,7 @@ mod basic;
 mod congestion;
 mod core_statement_limit;
 mod data_faults;
+mod execution_lag;
 mod garbage_collection;
 mod key_rotation;
 mod large_witness;
