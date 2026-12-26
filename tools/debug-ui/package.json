@@ -19,6 +19,7 @@
   "scripts": {
     "start": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "preview": "vite preview",
     "lint": "eslint . && prettier --check src",
     "fix": "eslint . --fix && prettier --write src"
