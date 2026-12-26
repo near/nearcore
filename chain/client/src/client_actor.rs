@@ -324,7 +324,7 @@ pub struct ClientActor {
     reported_header_head_epoch_height: Option<EpochHeight>,
 
     /// The target block height we're waiting for during fast-forward.
-    /// Some iff sandbox fast forward is in progress.
+    /// Not cleared once reached; see `fast_forward_in_progress`.
     #[cfg(feature = "sandbox")]
     fastforward_target_height: Option<near_primitives::types::BlockHeight>,
 
@@ -763,7 +763,7 @@ impl
                 )
             }
             near_client_primitives::types::SandboxMessage::SandboxFastForward(delta_height) => {
-                if self.fastforward_target_height.is_some() {
+                if self.fast_forward_in_progress() {
                     return near_client_primitives::types::SandboxResponse::SandboxFastForwardFailed(
                         "Consecutive fast_forward requests cannot be made while a current one is going on.".to_string());
                 }
@@ -777,7 +777,7 @@ impl
             }
             near_client_primitives::types::SandboxMessage::SandboxFastForwardStatus => {
                 near_client_primitives::types::SandboxResponse::SandboxFastForwardFinished(
-                    self.fastforward_target_height.is_none(),
+                    !self.fast_forward_in_progress(),
                 )
             }
         }
@@ -1160,6 +1160,16 @@ impl ClientActor {
         Ok(Some(new_latest_known))
     }
 
+    /// A fast forward is done once the final head reaches its target.
+    #[cfg(feature = "sandbox")]
+    fn fast_forward_in_progress(&self) -> bool {
+        // TODO(spice): `finality: final` resolves to the executed ancestor of the final head,
+        // which can trail it, so this can report the fast forward done too early.
+        self.fastforward_target_height.is_some_and(|target| {
+            !self.client.chain.final_head().is_ok_and(|final_head| final_head.height >= target)
+        })
+    }
+
     #[allow(clippy::needless_pass_by_ref_mut)] // &mut self is needed with the sandbox feature
     fn pre_block_production(&mut self) -> Result<(), Error> {
         #[cfg(feature = "sandbox")]
@@ -1173,18 +1183,6 @@ impl ClientActor {
             }
         }
         Ok(())
-    }
-
-    #[allow(clippy::needless_pass_by_ref_mut)] // &mut self is needed with the sandbox feature
-    fn post_block_production(&mut self) {
-        #[cfg(feature = "sandbox")]
-        if let Some(target) = self.fastforward_target_height {
-            if let Ok(head) = self.client.chain.head() {
-                if head.height >= target {
-                    self.fastforward_target_height = None;
-                }
-            }
-        }
     }
 
     /// Retrieves latest height, and checks if must produce next block.
@@ -1290,8 +1288,6 @@ impl ClientActor {
                 if let Err(err) = self.produce_block(height) {
                     // If there is an error, report it and let it retry on the next loop step.
                     tracing::error!(target: "client", height, ?err, "block production failed");
-                } else {
-                    self.post_block_production();
                 }
             }
         }
