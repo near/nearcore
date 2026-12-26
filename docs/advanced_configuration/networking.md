@@ -8,17 +8,23 @@ by modifying the "network" section of your "config.json" file:
     // ...
     "public_addrs": [],
     "allow_private_ip_in_public_addrs": false,
-    "experimental": {
-      "inbound_disabled": false,
-      "connect_only_to_boot_nodes": false,
-      "skip_sending_tombstones_seconds": 0,
-      "tier1_enable_inbound": true,
-      "tier1_enable_outbound": false,
-      "tier1_connect_interval": {
+    "tier1": {
+      "enable_inbound": true,
+      "enable_outbound": true,
+      "connect_interval": {
         "secs": 60,
         "nanos": 0
       },
-      "tier1_new_connections_per_attempt": 50
+      "new_connections_per_attempt": 50,
+      "advertise_proxies_interval": {
+        "secs": 900,
+        "nanos": 0
+      }
+    },
+    "experimental": {
+      "inbound_disabled": false,
+      "connect_only_to_boot_nodes": false,
+      "skip_sending_tombstones_seconds": 0
     }
   },
   // ...
@@ -32,7 +38,7 @@ direct (aka TIER1) connections between each other, which will optimize the
 communication latency and minimize the number of dropped chunks. If you are a
 validator, you can enable TIER1 connections by setting the following fields in the config:
 
-* [public_addrs](https://github.com/near/nearcore/blob/d95a5f58d998c69cb8d4e965ad6b0a440cf3f233/chain/network/src/config_json.rs#L154)
+* `public_addrs`
   * this is a list of the public addresses (in the format `"<node public key>@<IP>:<port>"`)
     of trusted nodes, which are willing to route messages to your node
   * this list will be broadcasted to the network so that other validator nodes can connect
@@ -44,19 +50,25 @@ validator, you can enable TIER1 connections by setting the following fields in t
     `public_addrs` to a list (<=10 entries) of proxy nodes that you trust (arbitrary nodes
     with static public IPs).
   * support for nodes with dynamic public IPs is not implemented yet.
-* [experimental.tier1_enable_outbound](https://github.com/near/nearcore/blob/d95a5f58d998c69cb8d4e965ad6b0a440cf3f233/chain/network/src/config_json.rs#L213)
+* `tier1.enable_outbound`
   * makes your node actively try to establish outbound TIER1 connections (recommended)
     once it learns about the public addresses of other validator nodes. If disabled, your
     node won't try to establish outbound TIER1 connections, but it still may accept
     incoming TIER1 connections from other nodes.
-  * currently `false` by default, but will be changed to `true` by default in the future
-* [experimental.tier1_enable_inbound](https://github.com/near/nearcore/blob/d95a5f58d998c69cb8d4e965ad6b0a440cf3f233/chain/network/src/config_json.rs#L209)
+  * `true` by default
+* `tier1.enable_inbound`
   * makes your node accept inbound TIER1 connections from other validator nodes.
-  * disable both `tier1_enable_inbound` and `tier1_enable_outbound` if you want to opt-out
+  * disable both `tier1.enable_inbound` and `tier1.enable_outbound` if you want to opt-out
     from the TIER1 communication entirely
-  * disable `tier1_enable_inbound` if you are not a validator AND you don't want your
+  * disable `tier1.enable_inbound` if you are not a validator AND you don't want your
     node to act as a proxy for validators.
   * `true` by default
+
+These options used to be `experimental.tier1_enable_inbound`,
+`experimental.tier1_enable_outbound`, `experimental.tier1_connect_interval` and
+`experimental.tier1_new_connections_per_attempt`. The node ignores those names
+and logs a warning about unrecognized fields, so move them to the `tier1`
+section.
 
 ### Decode memory limits
 
