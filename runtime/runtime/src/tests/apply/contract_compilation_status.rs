@@ -112,9 +112,8 @@ impl Fixture {
         let mut processing = ApplyProcessingState::new(&self.state, trie, &self.epochs);
         let delayed = DelayedReceiptQueueWrapper::new(
             DelayedReceiptQueue::load(&processing.state_update).unwrap(),
-            &self.epochs,
+            self.epochs.shard_layout(&self.state.epoch_id).unwrap(),
             self.state.shard_id,
-            self.state.epoch_id,
         );
         let bandwidth = run_bandwidth_scheduler(
             &self.state,
@@ -586,9 +585,8 @@ fn pipeline_submission_limit_falls_back_to_demand_preparation() {
     let mut processing = ApplyProcessingState::new(&f.state, trie, &f.epochs);
     let delayed = DelayedReceiptQueueWrapper::new(
         DelayedReceiptQueue::load(&processing.state_update).unwrap(),
-        &f.epochs,
+        f.epochs.shard_layout(&f.state.epoch_id).unwrap(),
         f.state.shard_id,
-        f.state.epoch_id,
     );
     let bandwidth = run_bandwidth_scheduler(
         &f.state,

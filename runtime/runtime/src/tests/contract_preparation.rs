@@ -11,9 +11,7 @@ use near_primitives::receipt::{
 };
 use near_primitives::shard_layout::{ShardLayout, ShardUId};
 use near_primitives::test_utils::MockEpochInfoProvider;
-use near_primitives::types::{
-    AccountId, Balance, EpochId, EpochInfoProvider, MerkleHash, StateChangeCause,
-};
+use near_primitives::types::{AccountId, Balance, EpochInfoProvider, MerkleHash, StateChangeCause};
 use near_primitives::version::PROTOCOL_VERSION;
 use near_store::test_utils::TestTriesBuilder;
 use near_store::trie::receipts_column_helper::{DelayedReceiptQueue, TrieQueue};
@@ -82,7 +80,7 @@ fn schedule_contract_preparation_once(contents: DelayedReceiptQueueContents) -> 
     let runtime_config = Arc::new(RuntimeConfig::test());
     let public_key = PublicKey::empty(KeyType::ED25519);
     let tries = TestTriesBuilder::new()
-        .with_shard_layout(shard_layout)
+        .with_shard_layout(shard_layout.clone())
         .with_flat_storage(true)
         .with_in_memory_tries(true)
         .build();
@@ -112,8 +110,7 @@ fn schedule_contract_preparation_once(contents: DelayedReceiptQueueContents) -> 
 
     let state_update = tries.new_trie_update(shard_uid, state_root);
     let queue = DelayedReceiptQueue::load(&state_update).unwrap();
-    let delayed_receipts =
-        DelayedReceiptQueueWrapper::new(queue, &epoch_info_provider, shard_id, EpochId::default());
+    let delayed_receipts = DelayedReceiptQueueWrapper::new(queue, shard_layout, shard_id);
     let contract_cache = FilesystemContractRuntimeCache::test().unwrap();
     let mut pipeline_manager = ReceiptPreparationPipeline::new(
         Arc::clone(&runtime_config),
