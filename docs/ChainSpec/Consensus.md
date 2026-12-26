@@ -177,6 +177,13 @@ There's a parameter $\operatorname{epoch\_ length} \ge 3$ that defines the minim
 
 (see the definition of *logically including* approvals in [approval requirements](#approvals-requirements))
 
+With SPICE, execution is certified after consensus, and an epoch also waits for certification. Say $\operatorname{cert}(X)$ is the epoch of the last certified block that the header of $X$ records. The rules above change as follows:
+
+- A block $B$ in $e_{cur}$ with $\operatorname{h}(\operatorname{prev}(B)) \ge h+\operatorname{epoch\_ length}-3$ must include approvals from more than $^2\!/_3$ of $\operatorname{BP}(e_{next})$ only if $\operatorname{cert}(\operatorname{prev}(B)) = e_{cur}$. The finality condition does not apply.
+- The first block $B$ in $e_{next}$ is the first block for which $F = \operatorname{last\_ final}(\operatorname{prev}(B))$ satisfies $\operatorname{h}(F) \ge h+\operatorname{epoch\_ length}-3$, $\operatorname{h}(F)+2 = \operatorname{h}(\operatorname{prev}(B))$ and $\operatorname{cert}(F) = e_{cur}$.
+
+So the last block of $e_{cur}$ finalizes its grandparent $F$, and the blocks after $F$ include approvals from $\operatorname{BP}(e_{next})$. These are the two facts that the [safety](#safety) proof uses at an epoch switch.
+
 ## Safety
 
 Note that with the implementation above a honest block producer can never produce two endorsements with the same `prev_height` (call this condition *conflicting endorsements*), neither can they produce a skip message `s` and an endorsement `e` such that `s.prev_height < e.prev_height and s.target_height >= e.target_height` (call this condition *conflicting skip and endorsement*).
