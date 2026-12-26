@@ -1,6 +1,7 @@
 use super::{derive_epoch_sync_hash, update_sync_hashes};
 use crate::test_utils::{get_chain_with_genesis, setup};
-use crate::{Chain, ChainStore};
+use crate::{Chain, ChainStore, Error};
+use assert_matches::assert_matches;
 use near_async::time::{Clock, FakeClock};
 use near_chain_configs::test_genesis::TestGenesisBuilder;
 use near_epoch_manager::EpochManagerAdapter;
@@ -354,4 +355,41 @@ fn receive_state_sync_block_skips_duplicate_extra_block_refcount() {
     // Repeated delivery of an extra block must not bump its refcount again.
     chain.receive_state_sync_block(&sync_hash, Arc::clone(extra_block)).unwrap();
     assert_eq!(chain.chain_store().get_block_refcount(extra_block.hash()), 1);
+}
+
+#[test]
+fn receive_state_sync_block_returns_extra_block_lookup_error() {
+    let clock = FakeClock::default();
+    let (mut chain, epoch_manager, _, signer) = setup(clock.clock());
+    let genesis = chain.get_block(&chain.genesis().hash().clone()).unwrap();
+    let mut block_merkle_tree = PartialMerkleTree::clone(
+        &chain.chain_store().get_block_merkle_tree(genesis.hash()).unwrap(),
+    );
+    let mut blocks = vec![genesis];
+    for _ in 0..4 {
+        let prev = blocks.last().unwrap();
+        let mut builder = TestBlockBuilder::from_prev_block(clock.clock(), prev, signer.clone())
+            .block_merkle_tree(&mut block_merkle_tree);
+        if prev.header().is_genesis() {
+            builder = builder.epoch_sync_data_hash(
+                epoch_manager.compute_epoch_sync_data_hash(prev.hash()).unwrap(),
+            );
+        }
+        let block = builder.build();
+        chain.sync_block_headers(vec![block.header().clone().into()]).unwrap();
+        blocks.push(block);
+    }
+
+    let prev_block = &blocks[3];
+    let sync_hash = *blocks[4].hash();
+    chain.receive_state_sync_block(&sync_hash, Arc::clone(prev_block)).unwrap();
+
+    // Without the header of the block before the sync prev block, the extra block
+    // hashes can't be worked out, and the error reaches the caller.
+    let mut store_update = chain.chain_store().store().store_update();
+    store_update.delete(DBCol::BlockHeader, blocks[2].hash().as_bytes());
+    store_update.commit();
+
+    let err = chain.receive_state_sync_block(&sync_hash, Arc::clone(&blocks[1])).unwrap_err();
+    assert_matches!(err, Error::DBNotFoundErr(_));
 }

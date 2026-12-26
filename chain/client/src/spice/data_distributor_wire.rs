@@ -365,7 +365,10 @@ impl From<&SpiceCodedDataIdentifier> for CodedId {
     fn from(id: &SpiceCodedDataIdentifier) -> Self {
         match id {
             SpiceCodedDataIdentifier::ReceiptProof { block_hash, from_shard_id, to_shard_id } => {
-                Self::ReceiptProof(ReceiptProofId::new(*block_hash, *from_shard_id, *to_shard_id))
+                Self::ReceiptProof(ReceiptProofId {
+                    source: SpiceChunkId { block_hash: *block_hash, shard_id: *from_shard_id },
+                    to_shard: *to_shard_id,
+                })
             }
             SpiceCodedDataIdentifier::Witness { block_hash, shard_id } => {
                 Self::Witness(SpiceChunkId { block_hash: *block_hash, shard_id: *shard_id })

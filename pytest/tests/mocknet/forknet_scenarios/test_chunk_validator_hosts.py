@@ -9,6 +9,7 @@ class TestChunkValidatorHosts(TestReleaseCandidate):
     """
     TestReleaseCandidate with 10 chunk producer hosts and 2 hosts that are only
     chunk validators. Those 2 start without state and download genesis from GCS.
+    The traffic source is the cloud archive, as in TestReleaseCandidate.
     """
 
     def __init__(self, args):

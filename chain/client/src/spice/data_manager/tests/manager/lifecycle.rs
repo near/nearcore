@@ -226,7 +226,7 @@ fn a_needed_receipt_proof_from_a_block_whose_header_is_not_stored_is_not_tracked
     let requests = manager.need(1, slice::from_ref(&source));
 
     assert!(requests.is_empty());
-    let id = CodedId::receipt_proof(source.block_hash, source.shard_id, ShardId::new(1));
+    let id = CodedId::receipt_proof(source.clone(), ShardId::new(1));
     assert!(!manager.is_tracking(&id));
 }
 

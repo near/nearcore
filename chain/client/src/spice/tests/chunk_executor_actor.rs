@@ -1,9 +1,6 @@
 use crate::spice::chunk_executor_actor::{
-    CatchupFinished, ChunkExecutorActor, is_descendant_of_final_execution_head,
-};
-use crate::spice::chunk_executor_actor::{ExecutorApplyChunksDone, get_witness};
-use crate::spice::chunk_executor_actor::{
-    ExecutorIncomingUnverifiedReceipts, receipt_proof_exists, save_receipt_proof,
+    CatchupFinished, ChunkExecutorActor, ExecutorApplyChunksDone,
+    ExecutorIncomingUnverifiedReceipts, is_descendant_of_final_execution_head,
 };
 use crate::spice::data_distributor_actor::SpiceDataDistributorAdapter;
 use crate::spice::data_distributor_actor::SpiceDistributorOutgoingReceipts;
@@ -408,11 +405,7 @@ fn simulate_single_outgoing_message(actors: &mut [TestActor], message: &Outgoing
             for receipt_proof in receipt_proofs {
                 actors.iter_mut().for_each(|actor| {
                     if actor.actor.validator_signer.get().is_some() {
-                        let id = ReceiptProofId::new(
-                            *block_hash,
-                            receipt_proof.1.from_shard_id,
-                            receipt_proof.1.to_shard_id,
-                        );
+                        let id = ReceiptProofId::from_shard_proof(*block_hash, &receipt_proof.1);
                         actor.handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
                             id,
                             receipt_proof: receipt_proof.clone(),
@@ -1125,14 +1118,16 @@ fn test_a_valid_network_receipt_is_saved() {
     // path can put it in this actor's store.
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
-    assert!(receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
 #[spice_only_test]
@@ -1153,13 +1148,15 @@ fn test_an_invalid_network_receipt_is_dropped() {
         Balance::from_near(1),
         PROTOCOL_VERSION,
     ));
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     let store = actors[0].chain.chain_store.store();
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     // Nothing is buffered for a later retry either.
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
 }
@@ -1180,14 +1177,16 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     assert_eq!(actors[0].actor.pending_receipts_count(), 0);
     let to_shard_id = tracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
     let store = actors[0].chain.chain_store.store();
 
-    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
+    actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts {
+        id: id.clone(),
+        receipt_proof,
+    });
 
     // Buffered, not dropped: the source block's execution results are not in yet.
-    assert!(!receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(!store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 
     actors[0].handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
@@ -1195,7 +1194,7 @@ fn test_receipt_arriving_before_its_executor_exists_is_buffered_until_execution_
     record_endorsements(&mut actors, &block);
     actors[0].handle_with_internal_events(ExecutionResultEndorsed { block_hash: *block.hash() });
 
-    assert!(receipt_proof_exists(&store, block.hash(), to_shard_id, from_shard_id));
+    assert!(store.chain_store().receipt_proof_exists(&id.source, id.to_shard));
 }
 
 /// A receipt for a shard this node does not track is dropped, not buffered: an early
@@ -1215,8 +1214,7 @@ fn test_a_receipt_for_an_untracked_shard_is_dropped() {
 
     let to_shard_id = untracked_shard(&actors[0], &block);
     let receipt_proof = outgoing_receipt_proof_to(&mut outgoing_rc, to_shard_id);
-    let from_shard_id = receipt_proof.1.from_shard_id;
-    let id = ReceiptProofId::new(*block.hash(), from_shard_id, to_shard_id);
+    let id = ReceiptProofId::from_shard_proof(*block.hash(), &receipt_proof.1);
 
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
 
@@ -1236,9 +1234,9 @@ fn test_a_receipt_buffered_below_the_shard_final_execution_head_is_dropped() {
     }
     let to_shard_id = tracked_shard(&actors[0], &fork_block);
     let from_shard_id = untracked_shard(&actors[0], &fork_block);
-    let id = ReceiptProofId::new(*fork_block.hash(), from_shard_id, to_shard_id);
     let receipt_proof =
         ReceiptProof(vec![], ShardProof { from_shard_id, to_shard_id, proof: vec![] });
+    let id = ReceiptProofId::from_shard_proof(*fork_block.hash(), &receipt_proof.1);
     actors[0].handle_with_internal_events(ExecutorIncomingUnverifiedReceipts { id, receipt_proof });
     assert_eq!(actors[0].actor.pending_receipts_count(), 1);
 
@@ -1591,8 +1589,12 @@ fn test_witness_is_saved() {
     actor.handle_with_internal_events(ProcessedBlock { block_hash: *block.hash() });
     assert!(block_executed(&actor, &block));
 
-    let witness = get_witness(actor.chain.chain_store().store_ref(), block.hash(), shard_id);
-    assert!(witness.is_some());
+    let chunk_store = actor.chain.chain_store().chunk_store();
+    let witness = chunk_store.get_witness(block.hash(), shard_id).expect("witness is saved");
+    assert_eq!(
+        chunk_store.get_contract_accesses(block.hash(), shard_id),
+        Some(witness.contract_accesses().iter().cloned().collect()),
+    );
 }
 
 #[spice_only_test]
@@ -2218,7 +2220,10 @@ impl BoundaryActor {
             let expected = produced(shard_uid);
             for to_shard_id in self.shard_layout.shard_ids() {
                 assert_eq!(
-                    receipt_proof_exists(&store, &block_hash, to_shard_id, from_shard_id),
+                    store.chain_store().receipt_proof_exists(
+                        &SpiceChunkId { block_hash, shard_id: from_shard_id },
+                        to_shard_id
+                    ),
                     expected,
                     "receipt proof {from_shard_id} -> {to_shard_id} at last pre-spice block {block_hash}",
                 );
@@ -2571,7 +2576,7 @@ impl CatchUpTest {
                 empty_outgoing_receipt_proofs(chain, sync_header.prev_hash(), from_shard_id);
             let proof =
                 proofs.into_iter().find(|proof| proof.1.to_shard_id == self.shard_id).unwrap();
-            save_receipt_proof(&mut store_update, sync_header.hash(), &proof);
+            store_update.chain_store_update().set_receipt_proof(sync_header.hash(), &proof);
         }
         store_update.commit();
         block

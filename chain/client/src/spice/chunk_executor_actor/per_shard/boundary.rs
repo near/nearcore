@@ -2,7 +2,6 @@
 //! distributing the last pre-spice block's pre-spice chunk as spice data.
 
 use super::PerShardChunkExecutor;
-use crate::spice::chunk_executor_actor::storage::save_witness_and_contract_accesses;
 use crate::spice::chunk_validator_actor::send_spice_chunk_endorsement;
 use crate::spice::data_distributor_actor::SpiceDistributorStateWitness;
 use near_async::messaging::{CanSend, IntoSender};
@@ -19,6 +18,7 @@ use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::{ChunkExecutionResult, SpiceChunkId};
 use near_primitives::validator_signer::ValidatorSigner;
+use near_store::adapter::StoreAdapter;
 use std::collections::HashSet;
 
 impl PerShardChunkExecutor {
@@ -92,13 +92,9 @@ impl PerShardChunkExecutor {
         let contract_accesses: HashSet<CodeHash> =
             witness.contract_accesses.iter().cloned().collect();
         let state_witness = SpiceChunkStateWitness::Boundary(witness);
-        save_witness_and_contract_accesses(
-            &self.chain_store,
-            block.hash(),
-            shard_id,
-            &state_witness,
-            &contract_accesses,
-        );
+        let mut store_update = self.chain_store.chunk_store().store_update();
+        store_update.set_witness(&state_witness);
+        store_update.commit();
         self.data_distributor_adapter
             .send(SpiceDistributorStateWitness { state_witness, contract_accesses });
         Ok(())

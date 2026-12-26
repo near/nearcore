@@ -56,11 +56,6 @@ impl ServePolicies {
         }
     }
 
-    /// The contract code `chunk` accessed, if this node has it in the store.
-    pub(crate) fn stored_accesses(&self, chunk: &SpiceChunkId) -> Option<HashSet<CodeHash>> {
-        self.witnesses.stored_accesses(chunk)
-    }
-
     /// Whether `account` is a recipient of the code the chunk of `shard_id` in
     /// `chunk_block_header` accessed.
     pub(crate) fn is_code_recipient(

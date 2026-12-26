@@ -368,7 +368,7 @@ wasmtime-45 = { package = "wasmtime", version = "=45.0.0", default-features = fa
     "cranelift",
     "winch",
 ] }
-wasmtime-48 = { package = "wasmtime", version = "=48.0.11", default-features = false, features = [
+wasmtime-48 = { package = "wasmtime", version = "=48.0.12", default-features = false, features = [
     "cranelift",
     "winch",
 ] }

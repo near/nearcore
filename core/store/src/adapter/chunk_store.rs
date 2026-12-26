@@ -9,7 +9,7 @@ use near_primitives::sharding::{ChunkHash, EncodedShardChunk, PartialEncodedChun
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::types::chunk_extra::ChunkExtra;
-use near_primitives::types::{BlockHeight, ShardId};
+use near_primitives::types::{BlockHeight, ShardId, SpiceChunkId};
 use near_primitives::utils::{
     get_block_shard_id, get_contract_accesses_key, get_spice_invalid_chunk_key, get_witnesses_key,
     index_to_bytes,
@@ -176,25 +176,20 @@ impl<'a> ChunkStoreUpdateAdapter<'a> {
         );
     }
 
-    pub fn set_witness(
-        &mut self,
-        block_hash: &CryptoHash,
-        shard_id: ShardId,
-        witness: &SpiceChunkStateWitness,
-    ) {
-        let key = get_witnesses_key(block_hash, shard_id);
-        self.store_update.set_ser(DBCol::witnesses(), &key, witness);
-    }
+    /// Also writes the witness's contract accesses, so readers can get them without the witness.
+    pub fn set_witness(&mut self, witness: &SpiceChunkStateWitness) {
+        let SpiceChunkId { block_hash, shard_id } = witness.chunk_id();
 
-    pub fn set_contract_accesses(
-        &mut self,
-        block_hash: &CryptoHash,
-        shard_id: ShardId,
-        contract_accesses: &HashSet<CodeHash>,
-    ) {
-        let key = get_contract_accesses_key(block_hash, shard_id);
-        let value: Vec<CodeHash> = contract_accesses.iter().cloned().collect();
-        self.store_update.set_ser(DBCol::contract_accesses(), &key, &value);
+        let witness_key = get_witnesses_key(block_hash, *shard_id);
+        self.store_update.set_ser(DBCol::witnesses(), &witness_key, witness);
+
+        let contract_access_key = get_contract_accesses_key(block_hash, *shard_id);
+        let contract_access: Vec<CodeHash> = witness.contract_accesses().iter().cloned().collect();
+        self.store_update.set_ser(
+            DBCol::contract_accesses(),
+            &contract_access_key,
+            &contract_access,
+        );
     }
 }
 

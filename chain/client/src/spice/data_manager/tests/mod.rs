@@ -2,7 +2,6 @@ use super::item::{CodedItem, CodedTracker, CommitmentState, PartInsertResult};
 use super::request::Requester;
 use super::serve_budget::BudgetConfig;
 use super::*;
-use crate::spice::chunk_executor_actor::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::data_distributor_wire::{Authenticated, Rejected, WireError, WireVerifier};
 use crate::spice::tests::coded_wire_id;
 use assert_matches::assert_matches;
@@ -65,11 +64,10 @@ fn encoder() -> Arc<ReedSolomonEncoder> {
 
 /// The id every item test collects under: receipts of shard 0 bound for shard 1.
 fn item_id() -> CodedId {
-    CodedId::ReceiptProof(ReceiptProofId::new(
-        CryptoHash::default(),
-        ShardId::new(0),
-        ShardId::new(1),
-    ))
+    CodedId::ReceiptProof(ReceiptProofId {
+        source: SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) },
+        to_shard: ShardId::new(1),
+    })
 }
 
 fn receipt_data(from_shard: u64, to_shard: u64) -> SpiceData {
@@ -323,7 +321,10 @@ fn ordinals(ordinals: &[u64]) -> BTreeSet<u64> {
 }
 
 fn receipt_id(block: &Block, from_shard: u64, to_shard: u64) -> CodedId {
-    CodedId::receipt_proof(*block.hash(), ShardId::new(from_shard), ShardId::new(to_shard))
+    CodedId::receipt_proof(
+        SpiceChunkId { block_hash: *block.hash(), shard_id: ShardId::new(from_shard) },
+        ShardId::new(to_shard),
+    )
 }
 
 /// Encodes `data` into wire parts under its commitment.
@@ -364,7 +365,7 @@ fn parts_with_ordinals(parts: &[SpiceDataPart], ordinals: &[u64]) -> Vec<SpiceDa
 fn save_proof(chain: &Chain, block: &Block, data: &SpiceData) {
     let SpiceData::ReceiptProof(proof) = data else { panic!("not a receipt proof") };
     let mut store_update = chain.chain_store.store().store_update();
-    save_receipt_proof(&mut store_update, block.hash(), proof);
+    store_update.chain_store_update().set_receipt_proof(block.hash(), proof);
     store_update.commit();
 }
 
@@ -386,16 +387,9 @@ fn witness_data_for(chunk_id: SpiceChunkId) -> SpiceData {
     )))
 }
 
-fn save_witness(chain: &Chain, block: &Block, data: &SpiceData) {
+fn save_witness(chain: &Chain, data: &SpiceData) {
     let SpiceData::StateWitness(witness) = data else { panic!("not a witness") };
-    let shard_id = witness.chunk_id().shard_id;
-    save_witness_and_contract_accesses(
-        &chain.chain_store.store().chain_store(),
-        block.hash(),
-        shard_id,
-        witness,
-        &HashSet::new(),
-    );
+    crate::spice::tests::save_witness(&chain.chain_store.store().chain_store(), witness);
 }
 
 fn witness_id(block: &Block, shard: u64) -> CodedId {

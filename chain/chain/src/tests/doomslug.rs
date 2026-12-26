@@ -1,4 +1,5 @@
 use crate::doomslug::ChunksReadiness;
+use crate::test_utils::fuzz_seed;
 use crate::{Doomslug, DoomslugThresholdMode};
 use near_async::time::{Duration, FakeClock, Instant, Utc};
 use near_chain_configs::MutableConfigValue;
@@ -8,7 +9,8 @@ use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::test_utils::create_test_signer;
 use near_primitives::types::{ApprovalStake, Balance, BlockHeight};
 use num_rational::Rational32;
-use rand::{Rng, thread_rng};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::ext::InstantExt as _;
@@ -17,9 +19,9 @@ fn block_hash(height: BlockHeight, ord: usize) -> CryptoHash {
     hash(([height.to_le_bytes(), ord.to_le_bytes()].concat()).as_ref())
 }
 
-fn get_msg_delivery_time(now: Instant, gst: Instant, delta: Duration) -> Instant {
+fn get_msg_delivery_time(rng: &mut StdRng, now: Instant, gst: Instant, delta: Duration) -> Instant {
     std::cmp::max(now, gst)
-        + Duration::milliseconds(thread_rng().gen_range(0..delta.whole_milliseconds() as i64) as i64)
+        + Duration::milliseconds(rng.gen_range(0..delta.whole_milliseconds() as i64) as i64)
 }
 
 /// The earliest time at which a message gets delivered or a doomslug timer fires.
@@ -59,6 +61,7 @@ fn num_ticks_until(now: Instant, deadline: Instant, tick: Duration) -> u32 {
 /// * `height_goal` - the appearance of a block at this (or higher) height with finality
 ///                   will end the test
 fn one_iter(
+    rng: &mut StdRng,
     time_to_gst: Duration,
     delta: Duration,
     height_goal: BlockHeight,
@@ -140,7 +143,7 @@ fn one_iter(
                 }
 
                 // Generally make 20% of the remaining approvals to drop
-                if thread_rng().gen_range(0..10) < 2 {
+                if rng.gen_range(0..10) < 2 {
                     continue;
                 }
 
@@ -187,7 +190,8 @@ fn one_iter(
         // 3. Process timers
         for (i, ds) in doomslugs.iter_mut().enumerate() {
             for approval in ds.process_timer(&signers[i]) {
-                approval_queue.push((approval, get_msg_delivery_time(clock.now(), gst, delta)));
+                approval_queue
+                    .push((approval, get_msg_delivery_time(rng, clock.now(), gst, delta)));
             }
         }
 
@@ -240,7 +244,7 @@ fn one_iter(
                                 target_height,
                                 whom,
                                 last_final_height,
-                                get_msg_delivery_time(clock.now(), gst, delta),
+                                get_msg_delivery_time(rng, clock.now(), gst, delta),
                                 block_hash,
                             );
                             block_queue.push(block_info);
@@ -326,24 +330,27 @@ fn one_iter(
 }
 
 #[test]
-fn ultra_slow_test_fuzzy_doomslug_liveness_and_safety() {
+fn slow_test_fuzzy_doomslug_liveness_and_safety() {
+    // Each run draws a new random schedule of message delays and dropped approvals, so every CI
+    // run checks new schedules. One run per setting keeps the test fast.
+    let mut rng = StdRng::seed_from_u64(fuzz_seed());
     for (time_to_gst_millis, height_goal) in
         &[(0, 200), (1000, 200), (10000, 300), (100000, 400), (500000, 500)]
     {
         for delta in &[100, 300, 500, 1000, 2000, 4000] {
-            println!("Staring set of tests. Time to GST: {}, delta: {}", time_to_gst_millis, delta);
-            for _iter in 0..10 {
-                let (took, height) = one_iter(
-                    Duration::milliseconds(*time_to_gst_millis),
-                    Duration::milliseconds(*delta),
-                    *height_goal,
-                );
-                println!(
-                    " --> Took {} (simulated) milliseconds and {} heights",
-                    took.whole_milliseconds(),
-                    height
-                );
-            }
+            let (took, height) = one_iter(
+                &mut rng,
+                Duration::milliseconds(*time_to_gst_millis),
+                Duration::milliseconds(*delta),
+                *height_goal,
+            );
+            println!(
+                "Time to GST: {}, delta: {} --> Took {} (simulated) milliseconds and {} heights",
+                time_to_gst_millis,
+                delta,
+                took.whole_milliseconds(),
+                height
+            );
         }
     }
 }

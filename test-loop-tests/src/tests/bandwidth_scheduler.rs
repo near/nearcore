@@ -37,7 +37,9 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::transaction::SignedTransaction;
 use near_primitives::types::Balance;
-use near_primitives::types::{AccountId, BlockHeight, Gas, Nonce, ShardId, ShardIndex};
+use near_primitives::types::{
+    AccountId, BlockHeight, Gas, Nonce, ShardId, ShardIndex, SpiceChunkId,
+};
 use near_primitives::version::{PROTOCOL_VERSION, ProtocolFeature};
 use near_store::adapter::StoreAdapter;
 use near_store::trie::outgoing_metadata::{ReceiptGroupsConfig, ReceiptGroupsQueue};
@@ -286,7 +288,10 @@ fn analyze_workload_blocks(
                 let outgoing_receipts: Vec<Receipt> = cur_shard_layout
                     .shard_ids()
                     .filter_map(|to_shard_id| {
-                        chain_store.get_receipt_proof(block.hash(), to_shard_id, shard_id)
+                        chain_store.get_receipt_proof(
+                            &SpiceChunkId { block_hash: *block.hash(), shard_id },
+                            to_shard_id,
+                        )
                     })
                     .flat_map(|proof| proof.0)
                     .collect();

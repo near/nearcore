@@ -321,8 +321,10 @@ fn a_sender_over_its_budget_has_new_accesses_not_wanted_and_earlier_ones_release
         vec![0; (sender_budget(TOTAL_PARTS) - 2 * MIN_PARKED_ACCESSES_CHARGE + 1) as usize]
             .into_boxed_slice();
     filler.merkle_proof = vec![];
-    let unknown_item =
-        CodedId::receipt_proof(hash(b"unknown block"), ShardId::new(0), ShardId::new(1));
+    let unknown_item = CodedId::receipt_proof(
+        SpiceChunkId { block_hash: hash(b"unknown block"), shard_id: ShardId::new(0) },
+        ShardId::new(1),
+    );
     let result = manager.manager.receive_from(&producer, &unknown_item, &commitment, vec![filler]);
     assert_matches!(result, Ok(PartsOutcome::Collecting));
 

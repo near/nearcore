@@ -3,7 +3,6 @@
 
 use super::coordinator::{ExecutorApplyChunksDone, FailedToApplyChunkError};
 use super::receipt_tracker::UnverifiedReceiptTracker;
-use super::storage::{save_receipt_proof, save_witness_and_contract_accesses};
 use crate::spice::chunk_validator_actor::send_spice_chunk_endorsement;
 use crate::spice::data_distributor_actor::{
     SpiceDataDistributorAdapter, SpiceDistributorOutgoingReceipts, SpiceDistributorStateWitness,
@@ -21,8 +20,7 @@ use near_chain::types::ApplyChunkResult;
 use near_chain::types::{ApplyChunkBlockContext, RuntimeAdapter, StorageDataSource};
 use near_chain::update_shard::{ShardUpdateReason, ShardUpdateResult, process_shard_update};
 use near_chain::{
-    Block, Chain, Error, collect_receipts, compute_transaction_validity,
-    get_chunk_clone_from_header,
+    Block, Chain, Error, collect_receipts, compute_transaction_validity, get_chunk_if_valid,
 };
 use near_chain_configs::MutableValidatorSigner;
 use near_epoch_manager::EpochManagerAdapter;
@@ -461,7 +459,8 @@ impl PerShardChunkExecutor {
         source_shard_layout
             .shard_ids()
             .filter_map(|from_shard_id| {
-                self.chain_store.get_receipt_proof(block_hash, to_shard_id, from_shard_id)
+                let source = SpiceChunkId { block_hash: *block_hash, shard_id: from_shard_id };
+                self.chain_store.get_receipt_proof(&source, to_shard_id)
             })
             .collect()
     }
@@ -759,13 +758,9 @@ impl PerShardChunkExecutor {
         let ChunkExecutionData { witness: state_witness, code_accesses: contract_accesses } =
             self.create_chunk_execution_data(block, apply_result, shard_id)?;
 
-        save_witness_and_contract_accesses(
-            &self.chain_store,
-            block.hash(),
-            shard_id,
-            &state_witness,
-            &contract_accesses,
-        );
+        let mut store_update = self.chain_store.chunk_store().store_update();
+        store_update.set_witness(&state_witness);
+        store_update.commit();
         self.data_distributor_adapter
             .send(SpiceDistributorStateWitness { state_witness, contract_accesses });
 
@@ -850,18 +845,7 @@ impl PerShardChunkExecutor {
         if !chunk_header.is_new_chunk(height) {
             return Ok(None);
         }
-        let chunk_store = self.chain_store.chunk_store();
-        match get_chunk_clone_from_header(&chunk_store, chunk_header) {
-            Ok(chunk) => Ok(Some(chunk)),
-            Err(Error::ChunkMissing(_))
-                if chunk_store
-                    .is_invalid_chunk(chunk_header.height_created(), chunk_header.chunk_hash())
-                    .is_some() =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+        get_chunk_if_valid(&self.chain_store.chunk_store(), chunk_header)
     }
 
     #[instrument(
@@ -960,10 +944,9 @@ impl PerShardChunkExecutor {
     }
 
     fn save_produced_receipts(&self, block_hash: &CryptoHash, receipt_proofs: &[ReceiptProof]) {
-        let store = self.chain_store.store();
-        let mut store_update = store.store_update();
+        let mut store_update = self.chain_store.store_update();
         for proof in receipt_proofs {
-            save_receipt_proof(&mut store_update, &block_hash, &proof)
+            store_update.set_receipt_proof(block_hash, proof);
         }
         store_update.commit();
     }

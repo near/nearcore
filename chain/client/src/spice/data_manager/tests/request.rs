@@ -12,8 +12,10 @@ fn test_checker(chain: &Chain) -> WireVerifier {
 fn wants(count: u64, ordinals: &[u64]) -> BTreeMap<SpiceCodedDataIdentifier, BTreeSet<u64>> {
     (0..count)
         .map(|shard| {
-            let id =
-                CodedId::receipt_proof(CryptoHash::default(), ShardId::new(shard), ShardId::new(0));
+            let id = CodedId::receipt_proof(
+                SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(shard) },
+                ShardId::new(0),
+            );
             (coded_wire_id(&id), self::ordinals(ordinals))
         })
         .collect()
@@ -459,7 +461,7 @@ fn codes(count: u8) -> BTreeSet<SpiceCodeId> {
 fn a_coded_entry_is_accepted_as_the_coded_id_the_puller_asked_for() {
     let chunk =
         SpiceChunkId { block_hash: CryptoHash::hash_bytes(b"block"), shard_id: ShardId::new(1) };
-    let receipt_proof = CodedId::receipt_proof(chunk.block_hash, chunk.shard_id, ShardId::new(2));
+    let receipt_proof = CodedId::receipt_proof(chunk.clone(), ShardId::new(2));
     for id in [receipt_proof, CodedId::Witness(chunk)] {
         let wants = [(SpiceCodedDataIdentifier::from(&id), ordinals(&[0]))].into();
 

@@ -15,6 +15,7 @@ use near_primitives::hash::{CryptoHash, hash};
 use near_primitives::shard_layout::ShardLayout;
 use near_primitives::sharding::{ReceiptProof, ShardChunk, ShardChunkHeader, ShardChunkHeaderV3};
 use near_primitives::spice::partial_data::SpiceCodedDataIdentifier;
+use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::ChunkProductionKey;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
 use near_primitives::test_utils::{
@@ -25,6 +26,8 @@ use near_primitives::utils::get_contract_accesses_key;
 use near_primitives::validator_signer::ValidatorSigner;
 use near_primitives::version::ProtocolFeature;
 use near_store::DBCol;
+use near_store::adapter::StoreAdapter;
+use near_store::adapter::chain_store::ChainStoreAdapter;
 use near_store::adapter::trie_store::TrieStoreAdapter;
 use std::num::NonZero;
 use std::sync::Arc;
@@ -39,12 +42,8 @@ pub(crate) fn coded_wire_id(id: &CodedId) -> SpiceCodedDataIdentifier {
 }
 
 impl CodedId {
-    pub(crate) fn receipt_proof(
-        block_hash: CryptoHash,
-        from_shard_id: ShardId,
-        to_shard_id: ShardId,
-    ) -> Self {
-        Self::ReceiptProof(ReceiptProofId::new(block_hash, from_shard_id, to_shard_id))
+    pub(crate) fn receipt_proof(source: SpiceChunkId, to_shard: ShardId) -> Self {
+        Self::ReceiptProof(ReceiptProofId { source, to_shard })
     }
 }
 
@@ -73,6 +72,12 @@ pub(crate) fn store_code(
         trie_update.increment_refcount_by(shard_uid, &hash(code), code, NonZero::new(1).unwrap());
     }
     trie_update.commit();
+}
+
+pub(crate) fn save_witness(chain_store: &ChainStoreAdapter, witness: &SpiceChunkStateWitness) {
+    let mut store_update = chain_store.chunk_store().store_update();
+    store_update.set_witness(witness);
+    store_update.commit();
 }
 
 /// Saves `block` and records it in the epoch manager the way block postprocessing

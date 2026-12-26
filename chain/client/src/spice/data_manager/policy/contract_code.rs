@@ -1,5 +1,4 @@
 use crate::metrics;
-use crate::spice::chunk_executor_actor::get_contract_accesses;
 use bytesize::ByteSize;
 use near_chain::Error;
 use near_chain::spice::all_stake_fallback::ChunkRecipients;
@@ -76,7 +75,8 @@ impl ContractCodeServePolicy {
         code_hash: &CodeHash,
     ) -> Result<Option<Box<[u8]>>, Error> {
         let store = self.chain_store.store();
-        let Some(accesses) = get_contract_accesses(&store, &chunk.block_hash, chunk.shard_id)
+        let Some(accesses) =
+            store.chunk_store().get_contract_accesses(&chunk.block_hash, chunk.shard_id)
         else {
             return Ok(None);
         };

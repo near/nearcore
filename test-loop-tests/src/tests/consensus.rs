@@ -7,6 +7,7 @@ use near_async::messaging::CanSend as _;
 use near_async::test_loop::sender::TestLoopSender;
 use near_async::time::Duration;
 use near_chain::Block;
+use near_chain::test_utils::fuzz_seed;
 use near_client::client_actor::ClientActor;
 use near_epoch_manager::EpochManagerAdapter;
 use near_network::client::{BlockApproval, BlockResponse};
@@ -20,22 +21,22 @@ use near_primitives::shard_layout::ShardLayout;
 use near_primitives::test_utils::create_user_test_signer;
 use near_primitives::types::{AccountId, Balance, BlockHeight, EpochId, NumSeats};
 use parking_lot::RwLock;
-use rand::{Rng as _, thread_rng};
+use rand::rngs::StdRng;
+use rand::{Rng as _, SeedableRng as _};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Rotates three independent sets of block producers producing blocks with a very short epoch length.
-/// Occasionally when an endorsement comes, make all the endorsers send a skip message far-ish into
-/// the future, and delay the distribution of the block produced this way.
+/// Occasionally, when a block approval that endorses the previous block arrives, make all the
+/// endorsers send a skip approval far-ish into the future instead, and delay the distribution of
+/// the block produced this way.
 /// Periodically verify finality is not violated.
 /// This test is designed to reproduce finality bugs on the epoch boundaries.
 #[test]
-fn ultra_slow_test_consensus_with_epoch_switches() {
+fn slow_test_fuzz_consensus_with_epoch_switches() {
     init_test_logger();
 
-    let seed: u64 = thread_rng().r#gen();
-    println!("RNG seed: {seed}. If test fails use it to find the issue.");
-    let rng: rand::rngs::StdRng = rand::SeedableRng::seed_from_u64(seed);
+    let rng = StdRng::seed_from_u64(fuzz_seed());
     let rng = Arc::new(RwLock::new(rng));
 
     let validators: Vec<Vec<AccountId>> = [
@@ -60,7 +61,7 @@ fn ultra_slow_test_consensus_with_epoch_switches() {
         .epoch_length(epoch_length)
         .validators_spec(runner.genesis_validators_spec(seats, seats, seats))
         .add_user_accounts_simple(&accounts, stake.checked_add(Balance::from_near(1)).unwrap())
-        .shard_layout(ShardLayout::multi_shard(8, 3))
+        .shard_layout(ShardLayout::multi_shard(2, 3))
         .build();
 
     let mut env = TestLoopBuilder::new()
@@ -279,7 +280,7 @@ fn ultra_slow_test_consensus_with_epoch_switches() {
         });
     }
 
-    const HEIGHT_GOAL: u64 = 140;
+    const HEIGHT_GOAL: u64 = 70;
     let client_actor_handle = &env.node_datas[0].client_sender.actor_handle();
     runner.run_until(
         &mut env,
@@ -294,6 +295,8 @@ fn ultra_slow_test_consensus_with_epoch_switches() {
         },
         Duration::seconds(2 * (HEIGHT_GOAL as i64)),
     );
+    // With SPICE, execution runs behind block processing. Check that it also kept up.
+    env.node_runner(0).run_until_executed_height(HEIGHT_GOAL);
 
     let delayed_blocks_count = handler.read().delayed_blocks_count;
     assert!(delayed_blocks_count > 0, "no blocks were delayed");

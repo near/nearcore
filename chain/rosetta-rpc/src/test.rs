@@ -6,7 +6,9 @@ use near_parameters::RuntimeConfigView;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::AccountId;
 use near_primitives::types::{Balance, BlockReference};
-use near_primitives::views::{AccountView, ActionView, SignedTransactionView};
+use near_primitives::views::{
+    AccountView, ActionView, SignedTransactionView, StateChangeCauseView,
+};
 use std::collections::HashMap;
 
 pub async fn test_convert_block_changes_to_transactions(
@@ -872,4 +874,65 @@ pub async fn test_execution_status_propagation(
         Some(crate::models::ExecutionStatus::Failure),
         "ReceiptProcessing tx must have execution_status: Failure"
     );
+}
+
+pub async fn test_block_transactions_are_sorted_by_identifier(
+    view_client_addr: &MultithreadRuntimeHandle<ViewClientActor>,
+    runtime_config: &RuntimeConfigView,
+) {
+    let account_id: AccountId = "alice.near".parse().unwrap();
+    let block_hash = CryptoHash::default();
+    let transaction_hash = CryptoHash::hash_bytes(b"transaction");
+    let receipt_count: u8 = 20;
+    let receipt_hashes: Vec<_> =
+        (1..=receipt_count).map(|index| CryptoHash::hash_bytes(&[index])).collect();
+    let mut causes =
+        vec![StateChangeCauseView::TransactionProcessing { tx_hash: transaction_hash }];
+    causes.extend(receipt_hashes.iter().map(|receipt_hash| {
+        StateChangeCauseView::ReceiptProcessing { receipt_hash: *receipt_hash }
+    }));
+    causes.push(StateChangeCauseView::ValidatorAccountsUpdate);
+    let accounts_changes = causes
+        .into_iter()
+        .zip(1..)
+        .map(|(cause, amount_in_near)| near_primitives::views::StateChangeWithCauseView {
+            cause,
+            value: near_primitives::views::StateChangeValueView::AccountUpdate {
+                account_id: account_id.clone(),
+                account: AccountView {
+                    amount: Balance::from_near(amount_in_near),
+                    code_hash: CryptoHash::default(),
+                    locked: Balance::ZERO,
+                    storage_paid_at: 0,
+                    storage_usage: 0,
+                    global_contract_hash: None,
+                    global_contract_account_id: None,
+                    state: Default::default(),
+                    bootstrap_nonce: None,
+                },
+            },
+        })
+        .collect();
+
+    let transactions = convert_block_changes_to_transactions(
+        view_client_addr,
+        runtime_config,
+        &block_hash,
+        accounts_changes,
+        HashMap::new(),
+        ExecutionToReceipts::empty(),
+        crate::gas_key_utils::GasKeyInfo::empty(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let identifiers: Vec<_> =
+        transactions.into_values().map(|tx| tx.transaction_identifier.hash).collect();
+    let mut receipt_identifiers: Vec<_> =
+        receipt_hashes.iter().map(|receipt_hash| format!("receipt:{receipt_hash}")).collect();
+    receipt_identifiers.sort();
+    let mut expected_identifiers = vec![format!("block-validators-update:{block_hash}")];
+    expected_identifiers.extend(receipt_identifiers);
+    expected_identifiers.push(format!("tx:{transaction_hash}"));
+    assert_eq!(identifiers, expected_identifiers);
 }

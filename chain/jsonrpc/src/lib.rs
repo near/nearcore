@@ -122,7 +122,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Semaphore;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 
 mod api;
@@ -3155,14 +3155,15 @@ async fn client_config_handler(State(handler): State<Arc<JsonRpcHandler>>) -> Re
 }
 
 fn get_cors(cors_allowed_origins: &[String]) -> CorsLayer {
-    if cors_allowed_origins == ["*".to_string()] {
+    if cors_allowed_origins.iter().any(|origin| origin == "*") {
         return CorsLayer::permissive();
     }
-    let mut cors = CorsLayer::new();
-    for origin in cors_allowed_origins {
-        cors = cors.allow_origin(origin.parse::<HeaderValue>().unwrap());
-    }
-    cors.allow_methods([Method::GET, Method::POST])
+    // `CorsLayer::allow_origin` replaces the allowed origins rather than adding to them, so all of
+    // them have to be passed in a single call.
+    let origins = cors_allowed_origins.iter().map(|origin| origin.parse::<HeaderValue>().unwrap());
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([AUTHORIZATION, ACCEPT, CONTENT_TYPE])
         .max_age(std::time::Duration::from_hours(1))
 }
@@ -3365,5 +3366,60 @@ fn tx_execution_status_meets_expectations(
             [TxExecutionStatus::Executed, TxExecutionStatus::Final].contains(actual)
         }
         TxExecutionStatus::Final => actual == &TxExecutionStatus::Final,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_cors;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use axum::routing::post;
+    use futures::executor::block_on;
+    use std::future::poll_fn;
+    use tower_service::Service;
+
+    /// Sends a CORS preflight request from `origin` and returns the allowed origin from the response.
+    fn preflight_allowed_origin(cors_allowed_origins: &[&str], origin: &str) -> Option<String> {
+        let cors_allowed_origins: Vec<String> =
+            cors_allowed_origins.iter().map(|origin| origin.to_string()).collect();
+        // `Router` is a `Service` for every body type, so pick one to make the calls unambiguous.
+        let mut service = Router::new()
+            .route("/", post(|| async {}))
+            .layer(get_cors(&cors_allowed_origins))
+            .into_service::<Body>();
+        let request = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = block_on(async {
+            poll_fn(|cx| service.poll_ready(cx)).await.unwrap();
+            service.call(request).await.unwrap()
+        });
+        let allowed_origin = response.headers().get("access-control-allow-origin")?;
+        Some(allowed_origin.to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn cors_allows_every_configured_origin() {
+        let allowed = ["https://a.example", "https://b.example"];
+        for origin in allowed {
+            assert_eq!(preflight_allowed_origin(&allowed, origin).as_deref(), Some(origin));
+        }
+        assert_eq!(preflight_allowed_origin(&allowed, "https://c.example"), None);
+    }
+
+    #[test]
+    fn cors_wildcard_allows_any_origin() {
+        for allowed in [&["*"][..], &["https://a.example", "*"]] {
+            assert_eq!(
+                preflight_allowed_origin(allowed, "https://c.example").as_deref(),
+                Some("*")
+            );
+        }
     }
 }

@@ -20,6 +20,10 @@ NEARD0="$BINARIES_DIR/neard0"
 STATE_FILE="$FORKNET_HOME/state"
 # The state of the test chain right after setup. `reset` restores it.
 START_BACKUP="$FORKNET_HOME/backups/start"
+# The cloud archive reader home that make-reader-home.sh makes on the traffic
+# generator. `neard mirror run --source-cloud-archive` reads the source chain
+# through it. It is not a file in NEAR_HOME, so new-test keeps it.
+READER_HOME="$NEAR_HOME/cloud-archive-reader"
 
 # Holds a lock on the forknet home until the script exits, so two commands
 # that change the host do not overlap. The setup and reset units skip it: no

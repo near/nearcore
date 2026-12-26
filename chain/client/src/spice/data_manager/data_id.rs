@@ -1,7 +1,7 @@
 use super::item::{AssembledDataError, SpiceData};
 use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
-use near_primitives::sharding::ReceiptProof;
+use near_primitives::sharding::{ReceiptProof, ShardProof};
 use near_primitives::spice::partial_data::CodeBlob;
 use near_primitives::spice::state_witness::SpiceChunkStateWitness;
 use near_primitives::stateless_validation::contract_distribution::CodeHash;
@@ -109,8 +109,9 @@ pub(crate) enum Decoded {
 }
 
 impl ReceiptProofId {
-    pub fn new(block_hash: CryptoHash, from_shard_id: ShardId, to_shard_id: ShardId) -> Self {
-        Self { source: SpiceChunkId { block_hash, shard_id: from_shard_id }, to_shard: to_shard_id }
+    pub fn from_shard_proof(block_hash: CryptoHash, shard_proof: &ShardProof) -> Self {
+        let source = SpiceChunkId { block_hash, shard_id: shard_proof.from_shard_id };
+        Self { source, to_shard: shard_proof.to_shard_id }
     }
 }
 

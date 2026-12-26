@@ -13,11 +13,10 @@ const PRODUCERS: u64 = 4;
 const CAP: u64 = 2 * PRODUCERS * PART_LENGTH;
 
 fn id() -> CodedId {
-    CodedId::ReceiptProof(ReceiptProofId::new(
-        CryptoHash::default(),
-        ShardId::new(0),
-        ShardId::new(1),
-    ))
+    CodedId::ReceiptProof(ReceiptProofId {
+        source: SpiceChunkId { block_hash: CryptoHash::default(), shard_id: ShardId::new(0) },
+        to_shard: ShardId::new(1),
+    })
 }
 
 /// Charges a request if it is within the cap, as the server does after serving it. Returns

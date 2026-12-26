@@ -1,4 +1,3 @@
-use crate::spice::chunk_executor_actor::receipt_proof_exists;
 use crate::spice::data_manager::{CodedId, ReceiptProofId};
 use near_chain::spice::chunk_application::shards_applied_itself;
 use near_chain::{Block, Error};
@@ -8,6 +7,7 @@ use near_primitives::block_header::BlockHeader;
 use near_primitives::hash::CryptoHash;
 use near_primitives::types::{AccountId, BlockHeight, ShardId, SpiceChunkId};
 use near_store::Store;
+use near_store::adapter::StoreAdapter;
 use near_store::adapter::chain_store::ChainStoreAdapter;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -57,11 +57,10 @@ pub(crate) fn needed_items(
     let mut ids = Vec::with_capacity(sources.len() * destinations.len());
     for from_shard in sources {
         for to_shard in &destinations {
-            ids.push(CodedId::ReceiptProof(ReceiptProofId::new(
-                *block.hash(),
-                from_shard,
-                *to_shard,
-            )));
+            ids.push(CodedId::ReceiptProof(ReceiptProofId {
+                source: SpiceChunkId { block_hash: *block.hash(), shard_id: from_shard },
+                to_shard: *to_shard,
+            }));
         }
     }
     Ok(ids)
@@ -92,7 +91,7 @@ pub(crate) fn lowest_needed_height(chain_store: &ChainStoreAdapter) -> Result<Bl
 
 /// Whether the proof from `source` into `to_shard` is persisted.
 pub(crate) fn is_done(store: &Store, source: &SpiceChunkId, to_shard: ShardId) -> bool {
-    receipt_proof_exists(store, &source.block_hash, to_shard, source.shard_id)
+    store.chain_store().receipt_proof_exists(source, to_shard)
 }
 
 /// Whether this node may start tracking an untracked proof of a processed block: never. A pushed
