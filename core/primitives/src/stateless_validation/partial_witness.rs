@@ -1,5 +1,6 @@
 use super::ChunkProductionKey;
 use crate::sharding::ShardChunkHeader;
+use crate::signing::{DomainSeparatedSignableMessage, SignedMessage, SigningDomain};
 use crate::types::{EpochId, SignatureDifferentiator};
 use crate::validator_signer::ValidatorSigner;
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
@@ -260,6 +261,120 @@ impl PartialEncodedStateWitnessInnerV2 {
     }
 }
 
+/// Wire-format V3 of the partial state witness: wraps the inner payload in a
+/// [`SignedMessage`], so the signing hash is derived from a typed
+/// [`SigningDomain::PartialEncodedStateWitness`] constant rather than a wire field. Emitted and
+/// accepted only under [`ProtocolFeature::DomainSeparatedMessageSigning`].
+///
+/// The inner shares V2's field set minus the on-wire `signature_differentiator`.
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
+pub struct PartialEncodedStateWitnessV3(SignedMessage<PartialEncodedStateWitnessInnerV3>);
+
+impl Debug for PartialEncodedStateWitnessV3 {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let inner = self.0.inner_unverified();
+        f.debug_struct("PartialEncodedStateWitnessV3")
+            .field("epoch_id", &inner.epoch_id)
+            .field("shard_id", &inner.shard_id)
+            .field("height_created", &inner.height_created)
+            .field("prev_block_hash", &inner.prev_block_hash)
+            .field("prev_prev_block_hash", &inner.prev_prev_block_hash)
+            .field("part_ord", &inner.part_ord)
+            .finish()
+    }
+}
+
+impl PartialEncodedStateWitnessV3 {
+    pub fn new(
+        epoch_id: EpochId,
+        chunk_header: ShardChunkHeader,
+        prev_prev_block_hash: CryptoHash,
+        part_ord: usize,
+        part: Vec<u8>,
+        encoded_length: usize,
+        signer: &ValidatorSigner,
+    ) -> Self {
+        let inner = PartialEncodedStateWitnessInnerV3 {
+            epoch_id,
+            shard_id: chunk_header.shard_id(),
+            height_created: chunk_header.height_created(),
+            prev_block_hash: *chunk_header.prev_block_hash(),
+            prev_prev_block_hash,
+            part_ord,
+            part: part.into_boxed_slice(),
+            encoded_length,
+        };
+        Self(SignedMessage::sign(inner, signer))
+    }
+
+    pub fn chunk_production_key(&self) -> ChunkProductionKey {
+        let inner = self.0.inner_unverified();
+        ChunkProductionKey {
+            shard_id: inner.shard_id,
+            epoch_id: inner.epoch_id,
+            height_created: inner.height_created,
+        }
+    }
+
+    pub fn prev_block_hash(&self) -> &CryptoHash {
+        &self.0.inner_unverified().prev_block_hash
+    }
+
+    pub fn prev_prev_block_hash(&self) -> &CryptoHash {
+        &self.0.inner_unverified().prev_prev_block_hash
+    }
+
+    pub fn verify(&self, public_key: &PublicKey) -> bool {
+        self.0.check_signature(public_key)
+    }
+
+    /// The raw signature bytes carried by the wrapper. Primarily exposed so cross-version
+    /// replay tests can graft the signature onto a different variant; production code should
+    /// use [`verify`](Self::verify).
+    pub fn signature(&self) -> &Signature {
+        self.0.signature()
+    }
+
+    pub fn part_ord(&self) -> usize {
+        self.0.inner_unverified().part_ord
+    }
+
+    pub fn part_size(&self) -> usize {
+        self.0.inner_unverified().part.len()
+    }
+
+    pub fn encoded_length(&self) -> usize {
+        self.0.inner_unverified().encoded_length
+    }
+
+    pub fn into_part(self) -> Box<[u8]> {
+        self.0.into_inner_unverified().part
+    }
+}
+
+/// Inner payload of [`PartialEncodedStateWitnessV3`]: V2's fields minus
+/// `signature_differentiator`. Domain separation moves into the typed
+/// [`SigningDomain::PartialEncodedStateWitness`] constant.
+#[derive(
+    Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshDeserializeBounded, ProtocolSchema,
+)]
+pub struct PartialEncodedStateWitnessInnerV3 {
+    epoch_id: EpochId,
+    shard_id: ShardId,
+    height_created: BlockHeight,
+    prev_block_hash: CryptoHash,
+    prev_prev_block_hash: CryptoHash,
+    part_ord: usize,
+    part: Box<[u8]>,
+    encoded_length: usize,
+}
+
+impl DomainSeparatedSignableMessage for PartialEncodedStateWitnessInnerV3 {
+    const DOMAIN: SigningDomain = SigningDomain::PartialEncodedStateWitness;
+}
+
 /// Wire-format versioned partial encoded state witness.
 ///
 /// V1 is the legacy format; V2 adds `prev_block_hash` and the grandparent
@@ -285,6 +400,11 @@ impl PartialEncodedStateWitnessInnerV2 {
 pub enum VersionedPartialEncodedStateWitness {
     V1(PartialEncodedStateWitness) = 0,
     V2(PartialEncodedStateWitnessV2) = 1,
+    /// Emitted and accepted only under
+    /// [`ProtocolFeature::DomainSeparatedMessageSigning`]. The signature moves onto
+    /// [`SignedMessage<PartialEncodedStateWitnessInnerV3>`]; the on-wire
+    /// `signature_differentiator` field is gone.
+    V3(PartialEncodedStateWitnessV3) = 2,
 }
 
 impl Debug for VersionedPartialEncodedStateWitness {
@@ -292,6 +412,7 @@ impl Debug for VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.fmt(f),
             Self::V2(v2) => v2.fmt(f),
+            Self::V3(v3) => v3.fmt(f),
         }
     }
 }
@@ -307,7 +428,17 @@ impl VersionedPartialEncodedStateWitness {
         signer: &ValidatorSigner,
         protocol_version: ProtocolVersion,
     ) -> Self {
-        if ProtocolFeature::EarlyKickout.enabled(protocol_version) {
+        if ProtocolFeature::DomainSeparatedMessageSigning.enabled(protocol_version) {
+            Self::V3(PartialEncodedStateWitnessV3::new(
+                epoch_id,
+                chunk_header,
+                prev_prev_block_hash,
+                part_ord,
+                part,
+                encoded_length,
+                signer,
+            ))
+        } else if ProtocolFeature::EarlyKickout.enabled(protocol_version) {
             Self::V2(PartialEncodedStateWitnessV2::new(
                 epoch_id,
                 chunk_header,
@@ -333,6 +464,7 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.chunk_production_key(),
             Self::V2(v2) => v2.chunk_production_key(),
+            Self::V3(v3) => v3.chunk_production_key(),
         }
     }
 
@@ -340,15 +472,17 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(_) => None,
             Self::V2(v2) => Some(v2.prev_block_hash()),
+            Self::V3(v3) => Some(v3.prev_block_hash()),
         }
     }
 
-    /// Grandparent anchor of the chunk (V2 only); see
+    /// Grandparent anchor of the chunk (V2/V3 only); see
     /// [`PartialEncodedStateWitnessV2::prev_prev_block_hash`].
     pub fn prev_prev_block_hash(&self) -> Option<&CryptoHash> {
         match self {
             Self::V1(_) => None,
             Self::V2(v2) => Some(v2.prev_prev_block_hash()),
+            Self::V3(v3) => Some(v3.prev_prev_block_hash()),
         }
     }
 
@@ -356,6 +490,7 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.verify(public_key),
             Self::V2(v2) => v2.verify(public_key),
+            Self::V3(v3) => v3.verify(public_key),
         }
     }
 
@@ -363,6 +498,7 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.part_ord(),
             Self::V2(v2) => v2.part_ord(),
+            Self::V3(v3) => v3.part_ord(),
         }
     }
 
@@ -370,6 +506,7 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.part_size(),
             Self::V2(v2) => v2.part_size(),
+            Self::V3(v3) => v3.part_size(),
         }
     }
 
@@ -377,6 +514,7 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.encoded_length(),
             Self::V2(v2) => v2.encoded_length(),
+            Self::V3(v3) => v3.encoded_length(),
         }
     }
 
@@ -384,16 +522,18 @@ impl VersionedPartialEncodedStateWitness {
         match self {
             Self::V1(v1) => v1.into_part(),
             Self::V2(v2) => v2.into_part(),
+            Self::V3(v3) => v3.into_part(),
         }
     }
 
     /// Stable metric-label string identifying the wire version. Used at every
-    /// metric emission site that needs to distinguish V1 from V2 traffic, so
+    /// metric emission site that needs to distinguish wire versions, so
     /// the `match` is written once here instead of at each call site.
     pub fn version_label(&self) -> &'static str {
         match self {
             Self::V1(_) => "v1",
             Self::V2(_) => "v2",
+            Self::V3(_) => "v3",
         }
     }
 }

@@ -1,5 +1,5 @@
 use super::partial_witness_actor::{
-    PartialWitnessActor, version_mismatch, witness_version_mismatch,
+    MessageVersion, PartialWitnessActor, version_mismatch, witness_version_mismatch,
 };
 use crate::stateless_validation::chunk_validation_actor::ChunkValidationSenderForPartialWitness;
 use assert_matches::assert_matches;
@@ -46,6 +46,10 @@ fn post_kickout_version() -> ProtocolVersion {
 
 fn pre_kickout_version() -> ProtocolVersion {
     ProtocolFeature::EarlyKickout.protocol_version().checked_sub(1).unwrap()
+}
+
+fn post_domain_sep_version() -> ProtocolVersion {
+    ProtocolFeature::DomainSeparatedMessageSigning.protocol_version()
 }
 
 /// A chain whose genesis epoch sits one version below `EarlyKickout`, so the receiver
@@ -126,15 +130,36 @@ fn witness_version_mismatch_unknown_epoch_proceeds_both_variants() {
 /// when we do not know the epoch's version.
 #[test]
 fn version_mismatch_boundary() {
-    // is_v2 = false (V1 message)
-    assert!(!version_mismatch(Some(pre_kickout_version()), false));
-    assert!(version_mismatch(Some(post_kickout_version()), false));
-    // is_v2 = true (V2 message)
-    assert!(version_mismatch(Some(pre_kickout_version()), true));
-    assert!(!version_mismatch(Some(post_kickout_version()), true));
+    // V1 message
+    assert!(!version_mismatch(Some(pre_kickout_version()), MessageVersion::V1));
+    assert!(version_mismatch(Some(post_kickout_version()), MessageVersion::V1));
+    // V2 message
+    assert!(version_mismatch(Some(pre_kickout_version()), MessageVersion::V2));
+    assert!(!version_mismatch(Some(post_kickout_version()), MessageVersion::V2));
     // Unknown epoch: never drop.
-    assert!(!version_mismatch(None, false));
-    assert!(!version_mismatch(None, true));
+    assert!(!version_mismatch(None, MessageVersion::V1));
+    assert!(!version_mismatch(None, MessageVersion::V2));
+}
+
+/// V3 is dropped before `DomainSeparatedMessageSigning` activation; V2 is dropped at or
+/// after it. V1 stays dropped at or after `EarlyKickout`, independent of the new boundary.
+#[test]
+fn version_mismatch_domain_separation_boundary() {
+    let pre_domain_sep =
+        ProtocolFeature::DomainSeparatedMessageSigning.protocol_version().checked_sub(1).unwrap();
+    let post_domain_sep = post_domain_sep_version();
+
+    // Before activation: V3 is wrong, V2 is right.
+    assert!(version_mismatch(Some(pre_domain_sep), MessageVersion::V3));
+    assert!(!version_mismatch(Some(pre_domain_sep), MessageVersion::V2));
+
+    // At or after activation: V2 is now stale, V3 takes over, V1 stays wrong.
+    assert!(!version_mismatch(Some(post_domain_sep), MessageVersion::V3));
+    assert!(version_mismatch(Some(post_domain_sep), MessageVersion::V2));
+    assert!(version_mismatch(Some(post_domain_sep), MessageVersion::V1));
+
+    // Unknown epoch: V3 is also not dropped.
+    assert!(!version_mismatch(None, MessageVersion::V3));
 }
 
 fn build_v2_witness(

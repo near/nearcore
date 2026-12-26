@@ -115,16 +115,19 @@ pub fn validate_partial_encoded_state_witness(
         store,
     )?);
 
-    // V1/V2 producer-resolution contract: see `VersionedPartialEncodedStateWitness` docstring.
+    // V1/V2/V3 producer-resolution contract: see `VersionedPartialEncodedStateWitness` docstring.
+    // V2 and V3 share the anchored producer resolution path (V3 differs only in the signing
+    // scheme — the grandparent anchor is unchanged).
     let chunk_producer = match partial_witness {
         VersionedPartialEncodedStateWitness::V1(_) => {
             epoch_manager.get_chunk_producer_info(&partial_witness.chunk_production_key())?
         }
-        VersionedPartialEncodedStateWitness::V2(v2) => resolve_and_verify_anchored_producer(
+        VersionedPartialEncodedStateWitness::V2(_)
+        | VersionedPartialEncodedStateWitness::V3(_) => resolve_and_verify_anchored_producer(
             epoch_manager,
             &partial_witness.chunk_production_key(),
-            v2.prev_block_hash(),
-            v2.prev_prev_block_hash(),
+            partial_witness.prev_block_hash().unwrap(),
+            partial_witness.prev_prev_block_hash().unwrap(),
             store,
             "witness",
         )?,
@@ -393,19 +396,22 @@ fn validate_witness_contract_accesses_signature(
     store: &Store,
 ) -> Result<(), Error> {
     let key = accesses.chunk_production_key();
-    // V1 uses the sampler; V2 looks the producer up from the anchor (like the witness
-    // path) and cross-checks the key first. An unresolvable anchor returns `DBNotFoundErr`,
-    // dropped quietly by the caller (this node is behind).
+    // V1 uses the sampler; V2/V3 look the producer up from the anchor (like the witness
+    // path) and cross-check the key first. V3 shares V2's resolution path — it differs only
+    // in the signing scheme. An unresolvable anchor returns `DBNotFoundErr`, dropped quietly
+    // by the caller (this node is behind).
     let chunk_producer = match accesses {
         ChunkContractAccesses::V1(_) => epoch_manager.get_chunk_producer_info(key)?,
-        ChunkContractAccesses::V2(v2) => resolve_and_verify_anchored_producer(
-            epoch_manager,
-            key,
-            v2.prev_block_hash(),
-            v2.prev_prev_block_hash(),
-            store,
-            "contract_accesses",
-        )?,
+        ChunkContractAccesses::V2(_) | ChunkContractAccesses::V3(_) => {
+            resolve_and_verify_anchored_producer(
+                epoch_manager,
+                key,
+                accesses.prev_block_hash().unwrap(),
+                accesses.prev_prev_block_hash().unwrap(),
+                store,
+                "contract_accesses",
+            )?
+        }
     };
     if !accesses.verify_signature(chunk_producer.public_key()) {
         return Err(Error::Other("Invalid witness contract accesses signature".to_owned()));

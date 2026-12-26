@@ -805,7 +805,8 @@ mod versioned_witness_tests {
             VersionedPartialEncodedStateWitness::V1(w) => {
                 T1MessageBody::PartialEncodedStateWitness(w)
             }
-            v @ VersionedPartialEncodedStateWitness::V2(_) => {
+            v @ (VersionedPartialEncodedStateWitness::V2(_)
+            | VersionedPartialEncodedStateWitness::V3(_)) => {
                 T1MessageBody::VersionedPartialEncodedStateWitness(v)
             }
         };
@@ -817,7 +818,8 @@ mod versioned_witness_tests {
             VersionedPartialEncodedStateWitness::V1(w) => {
                 T1MessageBody::PartialEncodedStateWitness(w)
             }
-            v @ VersionedPartialEncodedStateWitness::V2(_) => {
+            v @ (VersionedPartialEncodedStateWitness::V2(_)
+            | VersionedPartialEncodedStateWitness::V3(_)) => {
                 T1MessageBody::VersionedPartialEncodedStateWitness(v)
             }
         };

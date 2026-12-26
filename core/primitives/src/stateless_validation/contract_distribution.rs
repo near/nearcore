@@ -2,6 +2,7 @@ use super::ChunkProductionKey;
 use crate::borsh_bounded;
 #[cfg(feature = "solomon")]
 use crate::reed_solomon::{ReedSolomonEncoderDeserialize, ReedSolomonEncoderSerialize};
+use crate::signing::{DomainSeparatedSignableMessage, SignedMessage, SigningDomain};
 use crate::types::{SignatureDifferentiator, SpiceChunkId};
 use crate::{utils::compression::CompressedData, validator_signer::ValidatorSigner};
 use borsh::{BorshDeserialize, BorshDeserializeBounded, BorshSerialize};
@@ -58,6 +59,12 @@ pub enum ChunkContractAccesses {
     /// See `near_client::stateless_validation::validate` for the receive-side
     /// version gate and cross-check.
     V2(ChunkContractAccessesV2) = 1,
+    /// Emitted and accepted only under `ProtocolFeature::DomainSeparatedMessageSigning`.
+    /// Shares V2's field set (and its anchored producer resolution), but the signature moves
+    /// onto [`SignedMessage<ChunkContractAccessesInnerV3>`] — the on-wire
+    /// `signature_differentiator` field is gone; domain separation moves to
+    /// [`SigningDomain::ChunkContractAccesses`].
+    V3(ChunkContractAccessesV3) = 2,
 }
 
 /// Contains information necessary to identify StateTransitionData in the storage.
@@ -86,7 +93,16 @@ impl ChunkContractAccesses {
         signer: &ValidatorSigner,
         protocol_version: ProtocolVersion,
     ) -> Self {
-        if ProtocolFeature::EarlyKickout.enabled(protocol_version) {
+        if ProtocolFeature::DomainSeparatedMessageSigning.enabled(protocol_version) {
+            Self::V3(ChunkContractAccessesV3::new(
+                next_chunk,
+                contracts,
+                main_transition,
+                prev_block_hash,
+                prev_prev_block_hash,
+                signer,
+            ))
+        } else if ProtocolFeature::EarlyKickout.enabled(protocol_version) {
             Self::V2(ChunkContractAccessesV2::new(
                 next_chunk,
                 contracts,
@@ -104,6 +120,7 @@ impl ChunkContractAccesses {
         match self {
             Self::V1(accesses) => &accesses.inner.contracts,
             Self::V2(accesses) => &accesses.inner.contracts,
+            Self::V3(accesses) => &accesses.0.inner_unverified().contracts,
         }
     }
 
@@ -111,6 +128,7 @@ impl ChunkContractAccesses {
         match self {
             Self::V1(accesses) => &accesses.inner.next_chunk,
             Self::V2(accesses) => &accesses.inner.next_chunk,
+            Self::V3(accesses) => &accesses.0.inner_unverified().next_chunk,
         }
     }
 
@@ -118,22 +136,25 @@ impl ChunkContractAccesses {
         match self {
             Self::V1(accesses) => &accesses.inner.main_transition,
             Self::V2(accesses) => &accesses.inner.main_transition,
+            Self::V3(accesses) => &accesses.0.inner_unverified().main_transition,
         }
     }
 
-    /// Parent block of the chunk (V2 only).
+    /// Parent block of the chunk (V2/V3 only).
     pub fn prev_block_hash(&self) -> Option<&CryptoHash> {
         match self {
             Self::V1(_) => None,
             Self::V2(accesses) => Some(accesses.prev_block_hash()),
+            Self::V3(accesses) => Some(accesses.prev_block_hash()),
         }
     }
 
-    /// Grandparent anchor of the chunk (V2 only).
+    /// Grandparent anchor of the chunk (V2/V3 only).
     pub fn prev_prev_block_hash(&self) -> Option<&CryptoHash> {
         match self {
             Self::V1(_) => None,
             Self::V2(accesses) => Some(accesses.prev_prev_block_hash()),
+            Self::V3(accesses) => Some(accesses.prev_prev_block_hash()),
         }
     }
 
@@ -141,6 +162,7 @@ impl ChunkContractAccesses {
         match self {
             Self::V1(accesses) => accesses.verify_signature(public_key),
             Self::V2(accesses) => accesses.verify_signature(public_key),
+            Self::V3(accesses) => accesses.verify_signature(public_key),
         }
     }
 }
@@ -321,6 +343,80 @@ impl ChunkContractAccessesV2Inner {
             signature_differentiator: Self::DIFFERENTIATOR.to_owned(),
         }
     }
+}
+
+/// Wire-format V3 of [`ChunkContractAccesses`]: wraps the inner payload in a
+/// [`SignedMessage`] under [`SigningDomain::ChunkContractAccesses`]. Emitted and accepted
+/// only under [`ProtocolFeature::DomainSeparatedMessageSigning`]; shares V2's anchored
+/// producer resolution.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+pub struct ChunkContractAccessesV3(SignedMessage<ChunkContractAccessesInnerV3>);
+
+impl ChunkContractAccessesV3 {
+    fn new(
+        next_chunk: ChunkProductionKey,
+        contracts: HashSet<CodeHash>,
+        main_transition: MainTransitionKey,
+        prev_block_hash: CryptoHash,
+        prev_prev_block_hash: CryptoHash,
+        signer: &ValidatorSigner,
+    ) -> Self {
+        let inner = ChunkContractAccessesInnerV3 {
+            next_chunk,
+            contracts: contracts.into_iter().collect(),
+            main_transition,
+            prev_block_hash,
+            prev_prev_block_hash,
+        };
+        Self(SignedMessage::sign(inner, signer))
+    }
+
+    /// Parent block of the chunk these accesses belong to.
+    pub fn prev_block_hash(&self) -> &CryptoHash {
+        &self.0.inner_unverified().prev_block_hash
+    }
+
+    /// Grandparent anchor used to resolve the producer under `EarlyKickout`.
+    pub fn prev_prev_block_hash(&self) -> &CryptoHash {
+        &self.0.inner_unverified().prev_prev_block_hash
+    }
+
+    fn verify_signature(&self, public_key: &PublicKey) -> bool {
+        self.0.check_signature(public_key)
+    }
+}
+
+/// Inner payload of [`ChunkContractAccessesV3`]: V2's field set minus the on-wire
+/// `signature_differentiator`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BorshSerialize,
+    BorshDeserialize,
+    BorshDeserializeBounded,
+    ProtocolSchema,
+)]
+pub struct ChunkContractAccessesInnerV3 {
+    next_chunk: ChunkProductionKey,
+    contracts: Vec<CodeHash>,
+    main_transition: MainTransitionKey,
+    prev_block_hash: CryptoHash,
+    prev_prev_block_hash: CryptoHash,
+}
+
+impl DomainSeparatedSignableMessage for ChunkContractAccessesInnerV3 {
+    const DOMAIN: SigningDomain = SigningDomain::ChunkContractAccesses;
 }
 
 // Data structures for chunk validators to request contract code from chunk producers.
@@ -1255,6 +1351,17 @@ mod tests {
         ProtocolFeature::EarlyKickout.protocol_version()
     }
 
+    fn pre_domain_separation_version() -> ProtocolVersion {
+        ProtocolFeature::DomainSeparatedMessageSigning
+            .protocol_version()
+            .checked_sub(1)
+            .unwrap()
+    }
+
+    fn post_domain_separation_version() -> ProtocolVersion {
+        ProtocolFeature::DomainSeparatedMessageSigning.protocol_version()
+    }
+
     fn test_key() -> ChunkProductionKey {
         ChunkProductionKey {
             shard_id: ShardId::new(0),
@@ -1296,7 +1403,8 @@ mod tests {
     #[test]
     fn v2_accesses_carries_and_verifies_anchor() {
         let signer = create_test_signer("cp");
-        let accesses = make_accesses(&signer, post_kickout_version());
+        // V2 is produced in the EarlyKickout..DomainSeparatedMessageSigning window.
+        let accesses = make_accesses(&signer, pre_domain_separation_version());
         assert!(matches!(accesses, ChunkContractAccesses::V2(_)));
         assert_eq!(accesses.prev_block_hash(), Some(&CryptoHash::hash_bytes(b"prev")));
         assert_eq!(accesses.prev_prev_block_hash(), Some(&CryptoHash::hash_bytes(b"prev_prev")));
@@ -1304,6 +1412,32 @@ mod tests {
         // Signed by `cp`; verifies under cp's key, rejects another key.
         assert!(accesses.verify_signature(&signer.public_key()));
         assert!(!accesses.verify_signature(&create_test_signer("other").public_key()));
+    }
+
+    /// V3 shares V2's field set and anchored producer resolution. The signature wraps the
+    /// inner payload in a [`SignedMessage`] under
+    /// [`SigningDomain::ChunkContractAccesses`], so verification routes through
+    /// `SignedMessage::check_signature` instead of a wire-side `signature_differentiator`.
+    #[test]
+    fn v3_accesses_carries_and_verifies_anchor() {
+        let signer = create_test_signer("cp");
+        let accesses = make_accesses(&signer, post_domain_separation_version());
+        assert!(matches!(accesses, ChunkContractAccesses::V3(_)));
+        assert_eq!(accesses.prev_block_hash(), Some(&CryptoHash::hash_bytes(b"prev")));
+        assert_eq!(accesses.prev_prev_block_hash(), Some(&CryptoHash::hash_bytes(b"prev_prev")));
+        assert_eq!(accesses.chunk_production_key(), &test_key());
+        assert!(accesses.verify_signature(&signer.public_key()));
+        assert!(!accesses.verify_signature(&create_test_signer("other").public_key()));
+    }
+
+    /// Guards the V3 wire discriminant: adding variants in the wrong order would break
+    /// forwards compatibility for nodes that already deserialize V1/V2.
+    #[test]
+    fn v3_accesses_borsh_discriminant_is_two() {
+        let signer = create_test_signer("cp");
+        let accesses = make_accesses(&signer, post_domain_separation_version());
+        let bytes = borsh::to_vec(&accesses).unwrap();
+        assert_eq!(bytes[0], 2);
     }
 
     fn make_part() -> PartialEncodedContractDeploysPart {
