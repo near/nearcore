@@ -130,6 +130,9 @@ mod indexer;
 mod metrics;
 pub mod sharded_rpc;
 
+/// How long the coordinator waits for one node of the sharded rpc pool.
+const PER_PEER_TIMEOUT: Duration = Duration::seconds(10);
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub struct RpcPollingConfig {
     #[serde(with = "near_async::time::serde_duration_as_std")]
@@ -1799,8 +1802,15 @@ impl JsonRpcHandler {
     ) -> Result<Value, RpcError> {
         match node {
             RpcNodeHandle::RemoteNode(client) => {
+                let response =
+                    client.transport.send_jsonrpc_request(Message::Request(request), true);
                 let message =
-                    client.transport.send_jsonrpc_request(Message::Request(request), true).await?;
+                    self.clock.timeout(PER_PEER_TIMEOUT, response).await.map_err(|_| {
+                        RpcError::new_internal_error(
+                            None,
+                            "timed out waiting for a node in the sharded rpc pool".to_string(),
+                        )
+                    })??;
 
                 match message {
                     Message::Response(resp) => resp.result,
@@ -2473,13 +2483,12 @@ impl JsonRpcHandler {
                 request_groups.push((handle, req, node_idx, assigned_shards));
             }
 
-            // Fan out in parallel with per-peer timeout.
-            let per_peer_timeout = Duration::seconds(10);
+            // Fan out in parallel with per-peer timeout, which covers the local node too.
             let futures: Vec<_> = request_groups
                 .into_iter()
                 .map(|(handle, req, node_idx, assigned_shards)| {
                     let fut = self.run_coordinator_request_on_node(req, handle);
-                    let timeout_fut = self.clock.timeout(per_peer_timeout, fut);
+                    let timeout_fut = self.clock.timeout(PER_PEER_TIMEOUT, fut);
                     async move {
                         let result = match timeout_fut.await {
                             Ok(inner) => inner,
