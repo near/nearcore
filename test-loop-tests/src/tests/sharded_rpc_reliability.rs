@@ -11,7 +11,7 @@ use near_jsonrpc_primitives::types::changes::{
     RpcStateChangesInBlockRequest, RpcStateChangesInBlockResponse,
 };
 use near_jsonrpc_primitives::types::chunks::{ChunkReference, RpcChunkRequest};
-use near_jsonrpc_primitives::types::query::RpcQueryRequest;
+use near_jsonrpc_primitives::types::query::{QueryResponseKind, RpcQueryRequest};
 use near_jsonrpc_primitives::types::receipts::{ReceiptReference, RpcReceiptRequest};
 use near_o11y::testonly::init_test_logger;
 use near_primitives::hash::CryptoHash;
@@ -47,6 +47,31 @@ fn test_rpc_coordinator_sequential_retry() {
         let data = err.data.as_ref().expect("expected error data").to_string();
         assert!(data.contains("account nonexistent.near does not exist while viewing"), "{data}");
     }
+}
+
+/// A node that never answers must not hold up the query: the coordinator gives up
+/// on it after the per-peer timeout and asks the next node that tracks the shard.
+#[test]
+fn test_rpc_coordinator_sequential_retry_unresponsive_node() {
+    init_test_logger();
+    let mut h = ThreeNodeHarness::new();
+    *h.rpc0_fault.write() = Some(RpcFault::Hang);
+
+    let result = h
+        .env
+        .runner_for_account(&h.rpc1)
+        .run_jsonrpc_query(
+            RpcQueryRequest {
+                block_reference: BlockReference::Finality(Finality::None),
+                request: QueryRequest::ViewAccount { account_id: h.alice.clone() },
+            },
+            Duration::seconds(15),
+        )
+        .expect("rpc2 should answer after rpc0 times out");
+    let QueryResponseKind::ViewAccount(account) = result.kind else {
+        panic!("expected ViewAccount, got: {:?}", result.kind);
+    };
+    assert_eq!(account.amount, Balance::from_near(100));
 }
 
 /// Requests marked with the coordinator header (RequestSource::Coordinator)
