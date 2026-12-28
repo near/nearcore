@@ -8,3 +8,7 @@ pytest --skip-build mocknet/test_mocknet_ssh.py
 # Forknet host scripts with fake neard, gsutil and systemctl (runs local bash and jq).
 # ignore-spice-intentional: tests the mocknet tooling, not the chain.
 pytest --skip-build mocknet/test_host_scripts.py
+
+# RPC calls raise ConnectionRefusedError with the installed geventhttpclient.
+# ignore-spice-intentional: tests the mocknet tooling, not the chain.
+pytest --skip-build mocknet/test_rpc_connection_refused.py

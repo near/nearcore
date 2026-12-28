@@ -60,6 +60,22 @@ ClientConfigChange = typing.Dict[str, typing.Any]
 ClientConfigChanges = typing.Dict[int, ClientConfigChange]
 
 
+class SessionRaisingOriginalErrors(Session):
+    """Raises the original error of a request, such as `ConnectionRefusedError`.
+
+    geventhttpclient >= 2.7 raises its own class, with the original error as
+    `__cause__`.
+    """
+
+    def request(self, *args, **kwargs):
+        try:
+            return super().request(*args, **kwargs)
+        except OSError as error:
+            if error.__cause__ is None:
+                raise
+            raise error.__cause__
+
+
 # Return the session object that can be used for making http requests.
 #
 # Please note that if the request is consistently failing the default parameters
@@ -70,10 +86,10 @@ ClientConfigChanges = typing.Dict[int, ClientConfigChange]
 # with session() as s:
 #   r = s.get("http://example.com")
 def session(timeout=9, max_retries=5) -> Session:
-    return Session(connection_timeout=6,
-                   network_timeout=timeout,
-                   max_retries=max_retries,
-                   retry_delay=0.1)
+    return SessionRaisingOriginalErrors(connection_timeout=6,
+                                        network_timeout=timeout,
+                                        max_retries=max_retries,
+                                        retry_delay=0.1)
 
 
 class DownloadException(Exception):
