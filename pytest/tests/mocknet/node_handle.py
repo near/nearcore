@@ -6,7 +6,6 @@ import base64
 import json
 import pathlib
 import re
-import requests
 import shlex
 import sys
 import time
@@ -168,8 +167,7 @@ class NodeHandle:
                     assert 'result' in res
                     logger.info(f'Node {self.node.name()} is up')
                     return
-            except (ConnectionRefusedError,
-                    requests.exceptions.ConnectionError) as e:
+            except ConnectionError:
                 pass
             logger.info(
                 f'Node {self.node.name()} is not ready yet, will check again in 10 seconds'
