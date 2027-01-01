@@ -1227,6 +1227,17 @@ pub mod chunk_extra {
         }
 
         #[inline]
+        pub fn bandwidth_requests_mut(&mut self) -> &mut BandwidthRequests {
+            match self {
+                Self::V1(_) | Self::V2(_) | Self::V3(_) => {
+                    panic!("Calling bandwidth_requests_mut on V1, V2 or V3")
+                }
+                Self::V4(v4) => &mut v4.bandwidth_requests,
+                Self::V5(v5) => &mut v5.bandwidth_requests,
+            }
+        }
+
+        #[inline]
         pub fn proposed_split(&self) -> Option<&TrieSplit> {
             match self {
                 Self::V1(_) | Self::V2(_) | Self::V3(_) | Self::V4(_) => None,

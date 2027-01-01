@@ -157,6 +157,10 @@ pub enum ProtocolFeature {
     /// encoding of a SECP256K1 key (the Ed25519 key, then the hash). Before, only an Ed25519 key
     /// was accepted.
     PostQuantumCheckpoints,
+    /// At a shard split, only the left child's `ChunkExtra` keeps the parent's bandwidth requests,
+    /// because only the left child gets the parent's buffered receipts. Before, both children
+    /// kept them.
+    SplitBandwidthRequestsByChild,
 }
 
 impl ProtocolFeature {
@@ -203,6 +207,7 @@ impl ProtocolFeature {
             ProtocolFeature::ContractCompilationStatus => 158,
             ProtocolFeature::SplitValidatorProposalsByChild => 160,
             ProtocolFeature::PostQuantumCheckpoints => 161,
+            ProtocolFeature::SplitBandwidthRequestsByChild => 162,
             // Spice is setup to include nightly, but not be part of it for now so that features
             // that are released before spice can be tested properly.
             ProtocolFeature::Spice => 180,
@@ -256,7 +261,7 @@ pub fn assert_supported_protocol_version(current_protocol_version: ProtocolVersi
 const STABLE_PROTOCOL_VERSION: ProtocolVersion = 89;
 
 // On nightly, pick big enough version to support all features.
-const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 161;
+const NIGHTLY_PROTOCOL_VERSION: ProtocolVersion = 162;
 
 // TODO(spice): Once spice is mature and close to release make it part of nightly - at the point in
 // time cargo feature for spice should be removed as well.
