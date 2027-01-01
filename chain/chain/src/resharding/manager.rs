@@ -305,8 +305,9 @@ impl ReshardingManager {
     /// Builds a child's chunk extra at a split from the parent's. Chunk producers and
     /// stateless validation both use it, so they agree on the child's first chunk header.
     /// From `SplitValidatorProposalsByChild`, the child keeps only the parent's validator
-    /// proposals for its own accounts, and only the left child keeps the parent's bandwidth
-    /// requests, because only the left child gets the parent's buffered receipts.
+    /// proposals for its own accounts. From `SplitBandwidthRequestsByChild`, only the left child
+    /// keeps the parent's bandwidth requests, because only the left child gets the parent's
+    /// buffered receipts.
     // TODO(resharding): set all fields of `ChunkExtra`. Consider stronger typing. Clarify
     // where it should happen when `State` and `FlatState` update is implemented.
     pub fn child_chunk_extra(
@@ -325,9 +326,11 @@ impl ReshardingManager {
             child_chunk_extra.retain_validator_proposals(|account_id| {
                 child_shard_layout.account_id_to_shard_id(account_id) == child_shard_uid.shard_id()
             });
-            if retain_mode == RetainMode::Right {
-                *child_chunk_extra.bandwidth_requests_mut() = BandwidthRequests::empty();
-            }
+        }
+        if ProtocolFeature::SplitBandwidthRequestsByChild.enabled(child_protocol_version)
+            && retain_mode == RetainMode::Right
+        {
+            *child_chunk_extra.bandwidth_requests_mut() = BandwidthRequests::empty();
         }
         child_chunk_extra
     }
@@ -520,7 +523,7 @@ mod tests {
     #[test]
     fn test_only_left_child_keeps_bandwidth_requests() {
         let (layout, parent) = split_with_proposal_in_each_child();
-        let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version();
+        let version = ProtocolFeature::SplitBandwidthRequestsByChild.protocol_version();
 
         // Check: the parent's requests go to the child that gets its buffered receipts.
         let left = child_chunk_extra(&parent, &layout, RetainMode::Left, version);
@@ -556,14 +559,29 @@ mod tests {
     // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
     // `SplitValidatorProposalsByChild`.
     #[test]
-    fn test_child_keeps_all_proposals_and_requests_before_feature() {
+    fn test_child_keeps_all_validator_proposals_before_feature() {
         let (layout, parent) = split_with_proposal_in_each_child();
         let version = ProtocolFeature::SplitValidatorProposalsByChild.protocol_version() - 1;
 
-        // Check: both children keep all of the parent's proposals and bandwidth requests.
+        // Check: both children keep all of the parent's proposals.
         for retain_mode in [RetainMode::Left, RetainMode::Right] {
             let child = child_chunk_extra(&parent, &layout, retain_mode, version);
             assert_eq!(proposal_accounts(&child), proposal_accounts(&parent));
+        }
+    }
+
+    // TODO: delete once `MIN_SUPPORTED_PROTOCOL_VERSION` reaches
+    // `SplitBandwidthRequestsByChild`.
+    #[test]
+    fn test_child_keeps_all_bandwidth_requests_before_feature() {
+        let (layout, parent) = split_with_proposal_in_each_child();
+        let version = ProtocolFeature::SplitBandwidthRequestsByChild.protocol_version() - 1;
+
+        // Check: both children keep the parent's requests, also in the versions that already
+        // split the validator proposals.
+        assert!(ProtocolFeature::SplitValidatorProposalsByChild.enabled(version));
+        for retain_mode in [RetainMode::Left, RetainMode::Right] {
+            let child = child_chunk_extra(&parent, &layout, retain_mode, version);
             assert_eq!(child.bandwidth_requests(), parent.bandwidth_requests());
         }
     }

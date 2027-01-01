@@ -84,7 +84,7 @@ pub fn check_receipts_presence_after_resharding_block(
 
 /// Checks the bandwidth requests that the first chunks of a split parent's children carry.
 /// The parent must have requests at the resharding block. The left child must carry them
-/// unchanged. From `SplitValidatorProposalsByChild`, the right child must carry none.
+/// unchanged. From `SplitBandwidthRequestsByChild`, the right child must carry none.
 pub fn check_bandwidth_requests_after_resharding_block(
     account_in_left_child: AccountId,
     account_in_right_child: AccountId,
@@ -129,7 +129,7 @@ pub fn check_bandwidth_requests_after_resharding_block(
             let right_chunk = first_chunk(&account_in_right_child);
             let protocol_version = epoch_manager.get_epoch_protocol_version(&tip.epoch_id).unwrap();
             let right_requests =
-                if ProtocolFeature::SplitValidatorProposalsByChild.enabled(protocol_version) {
+                if ProtocolFeature::SplitBandwidthRequestsByChild.enabled(protocol_version) {
                     &BandwidthRequests::empty()
                 } else {
                     parent_requests
